@@ -1,0 +1,20 @@
+.DS_Store
+/node_modules/
+
+# React Router / Vite / Vercel
+/.react-router/
+/build/
+/.vercel/
+/dist/
+
+# Segreti e variabili d'ambiente (MAI su GitHub!)
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+*service-account*.json
+*serviceAccount*.json
+
+*.bak
+*.bak2
