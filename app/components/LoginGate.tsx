@@ -62,9 +62,6 @@ export const LoginGate: React.FC<{ children: React.ReactNode }> = ({ children })
               <h1 className="text-2xl font-black bg-gradient-to-r from-indigo-600 to-blue-600 bg-clip-text text-transparent">
                 FastScanAI Studio
               </h1>
-              <p className="text-xs text-gray-500 mt-0.5">
-                Manga Translation • Inpainting • Lettering
-              </p>
             </div>
           </div>
 
@@ -116,7 +113,7 @@ export const LoginGate: React.FC<{ children: React.ReactNode }> = ({ children })
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="Es. Michele"
+                  placeholder="Inserisci il tuo nome"
                   autoComplete="name"
                   className="w-full px-3.5 py-2.5 text-sm text-gray-900 bg-gray-50 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white"
                 />
@@ -130,7 +127,7 @@ export const LoginGate: React.FC<{ children: React.ReactNode }> = ({ children })
                 required
                 value={nickname}
                 onChange={(e) => setNickname(e.target.value)}
-                placeholder="Es. michelekun"
+                placeholder="Inserisci il tuo nickname"
                 autoComplete="username"
                 className="w-full px-3.5 py-2.5 text-sm text-gray-900 bg-gray-50 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white"
               />

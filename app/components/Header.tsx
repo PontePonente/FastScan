@@ -95,9 +95,6 @@ export const Header: React.FC = () => {
                   Studio Cloud
                 </span>
               </div>
-              <div className="text-[11px] text-gray-500 hidden lg:block">
-                Manga Translation • Inpainting • Lettering • Firestore Sync
-              </div>
             </div>
           </div>
 
