@@ -1,5 +1,5 @@
 import { initializeApp, getApps, type FirebaseApp } from "firebase/app";
-import { getAuth, GoogleAuthProvider, type Auth } from "firebase/auth";
+import { getAuth, type Auth } from "firebase/auth";
 import { getFirestore, type Firestore } from "firebase/firestore";
 
 const firebaseConfig = {
@@ -45,13 +45,23 @@ export function getFirebaseDb(): Firestore | null {
   return _db;
 }
 
-export const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({ prompt: "select_account" });
+/**
+ * Normalizza il nickname e lo converte nell'identificativo interno per Firebase Auth (Email/Password).
+ * L'utente non inserisce mai un'email: usa solo Nome, Nickname e Password.
+ */
+export function normalizeNickname(raw: string): string {
+  return raw.trim().toLowerCase();
+}
 
-export function getAllowedEmailsFromEnv(): string[] {
-  const raw = (import.meta.env.VITE_ALLOWED_EMAILS as string | undefined) || "";
-  return raw
-    .split(",")
-    .map((e) => e.trim().toLowerCase())
-    .filter(Boolean);
+export function isValidNickname(raw: string): boolean {
+  return /^[a-z0-9_-]{3,24}$/.test(normalizeNickname(raw));
+}
+
+export function nicknameToAuthEmail(nickname: string): string {
+  return `${normalizeNickname(nickname)}@fastscan.local`;
+}
+
+export function authEmailToNickname(email?: string | null): string {
+  if (!email) return "";
+  return email.replace(/@fastscan\.local$/i, "");
 }

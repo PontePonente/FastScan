@@ -4,56 +4,63 @@ rules_version = '2';
 // Assumed Data Model — FastScanAI
 // ===============================================================
 //
-// FastScanAI is a private, small-team manga translation studio app
-// using Firebase Auth (Google Sign-In) and Cloud Firestore.
+// FastScanAI uses Firebase Auth (Email/Password provider) where users
+// register directly in the app with Name + Nickname + Password.
+// Internally, the app maps `nickname` -> `<nickname>@fastscan.local`,
+// so `email_verified` is NOT true and there is no manual `allowedUsers`
+// allowlist — any signed-in user registered on the platform may access
+// shared workspace collections, while user profiles and sessions remain
+// strictly isolated per owner (`uid`).
 //
-// Collection: allowedUsers
-// Document ID: {email} (lowercase verified email, e.g. "user@gmail.com", max 254 chars)
-// Fields:
-//   - role: string (required, enum: 'admin' | 'member') - team RBAC role
-//   - displayName: string (optional, max 120 chars) - member display label
-//   - addedAt: timestamp | ISO-8601 string (optional, immutable once set) - when invited
+// Collection: users
+// Document ID: {uid} (Firebase Auth UID)
+// Fields (all required, strict schema):
+//   - name: string (1..80 chars) - user display name
+//   - nickname: string (3..24 chars, regex ^[a-z0-9_-]{3,24}$, immutable) - unique handle
+//   - role: string (enum: 'member' | 'admin'; must be 'member' on create, immutable)
+//   - createdAt: timestamp | ISO-8601 string (max 40 chars, immutable)
+//   - updatedAt: timestamp | ISO-8601 string (max 40 chars)
+//
+// Subcollection: users/{uid}/sessions
+// Document ID: {sessionId} (1..100 chars, e.g. 'current')
+// Fields (all required, strict schema):
+//   - sessionId: string (1..100 chars) - backend AI engine session ID
+//   - chapterId: string (0..200 chars) - linked chapter ID or empty string
+//   - chapterBaseFont: string (enum: 'anime-ace' | 'cc-meanwhile')
+//   - currentStep: int (1..4) - active studio wizard step
+//   - imageSize: map { w: number (0 < w <= 20000), h: number (0 < h <= 20000) }
+//   - balloons: list (max 150 items; maps representing BalloonData)
+//   - updatedAt: timestamp | ISO-8601 string (max 40 chars)
 //
 // Document: settings/backend
 // Fields (all required, strict schema):
-//   - tunnelUrl: string (max 300 chars; empty OR https://... OR http://localhost[:port][/...] OR http://127.0.0.1[:port][/...])
-//   - updatedAt: timestamp | ISO-8601 string (max 40 chars if string)
-//   - updatedBy: string (1..120 chars) - actor identifier (email/name/uid)
+//   - tunnelUrl: string (max 300 chars; empty OR https://... OR http://localhost[:port][/...] OR http://127.0.0.1[:port][/...], no whitespace)
+//   - updatedAt: timestamp | ISO-8601 string (max 40 chars)
+//   - updatedBy: string (1..120 chars) - actor identifier (nickname/name/uid)
 //
 // Collection: chapters
-// Document ID: {chapterId} (max 200 chars)
+// Document ID: {chapterId} (1..200 chars)
 // Fields (all required, strict schema):
 //   - title: string (1..200 chars) - chapter title
-//   - sourceUrl: string (max 500 chars; empty OR http(s)://...) - chapter source URL
+//   - sourceUrl: string (max 500 chars; empty OR http(s)://..., no whitespace)
 //   - baseFont: string (enum: 'anime-ace' | 'cc-meanwhile') - chapter default font
 //   - totalPages: int (0..500) - total pages in chapter
 //   - translatedCount: int (0..500) - number of translated pages
-//   - updatedAt: timestamp | ISO-8601 string (max 40 chars if string)
+//   - updatedAt: timestamp | ISO-8601 string (max 40 chars)
 //   - updatedBy: string (1..120 chars)
 //
 // Subcollection: chapters/{chapterId}/pages
-// Document ID: {pageId} (max 200 chars)
+// Document ID: {pageId} (1..200 chars)
 // Fields (all required, strict schema):
-//   - pageIndex: int (0..500) - 0-based or 1-based page order
+//   - pageIndex: int (0..500) - page order index
 //   - filename: string (1..200 chars) - image filename
 //   - status: string (enum: 'downloaded' | 'translated') - page processing status
-//   - chapterUrl: string (max 500 chars; empty OR http(s)://...) - parent chapter URL
+//   - chapterUrl: string (max 500 chars; empty OR http(s)://..., no whitespace)
 //   - sessionId: string (0..100 chars) - backend AI engine session ID
-//   - imageSize: map { w: number (0..20000), h: number (0..50000) }
+//   - imageSize: map { w: number (0 < w <= 20000), h: number (0 < h <= 20000) }
 //   - balloons: list (max 150 items; maps representing BalloonData)
-//   - updatedAt: timestamp | ISO-8601 string (max 40 chars if string)
+//   - updatedAt: timestamp | ISO-8601 string (max 40 chars)
 //   - updatedBy: string (1..120 chars)
-//
-// Subcollection: users/{uid}/sessions
-// Document ID: {sessionId} (max 100 chars)
-// Fields (all required, strict schema):
-//   - sessionId: string (0..100 chars) - backend AI engine session ID
-//   - chapterId: string (0..200 chars) - optional linked chapter ID (or empty)
-//   - chapterBaseFont: string (enum: 'anime-ace' | 'cc-meanwhile')
-//   - currentStep: int (1..4) - active studio wizard step
-//   - imageSize: map { w: number (0..20000), h: number (0..50000) }
-//   - balloons: list (max 150 items; maps representing BalloonData)
-//   - updatedAt: timestamp | ISO-8601 string (max 40 chars if string)
 //
 // ===============================================================
 
@@ -61,55 +68,29 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // ===============================================================
-    // Helper Functions — Authentication, Identity & RBAC
+    // Helper Functions — Authentication & Identity
     // ===============================================================
 
-    // Check if the request is authenticated
-    function isAuthenticated() {
-      return request.auth != null;
+    // Check if the request comes from an authenticated user with a valid UID
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
     }
 
-    // Check if the authenticated user has a verified email address
-    function hasVerifiedEmail() {
-      return isAuthenticated() &&
-             request.auth.token.email is string &&
-             request.auth.token.email.size() > 0 &&
-             request.auth.token.email_verified == true;
+    // Check if the authenticated user owns the target user-scoped path
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
     }
 
-    // Normalized lowercase email from verified Firebase Auth token
-    function authEmail() {
-      return request.auth.token.email.lower();
-    }
-
-    // Check if the authenticated user matches the path userId
-    function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
-    }
-
-    // Verify uid field matches caller on create (when present)
+    // Verify optional uid field matches caller on create (when present)
     function uidUnchanged() {
       return !('uid' in request.resource.data) ||
              request.resource.data.uid == request.auth.uid;
     }
 
-    // Verify uid field is not modified on update (when present)
+    // Verify optional uid field is not modified on update (when present)
     function uidNotModified() {
       return !('uid' in request.resource.data) ||
              request.resource.data.uid == resource.data.uid;
-    }
-
-    // Check if the authenticated, email-verified user is allowlisted in allowedUsers
-    function isTeamMember() {
-      return hasVerifiedEmail() &&
-             exists(/databases/$(database)/documents/allowedUsers/$(authEmail()));
-    }
-
-    // Check if the authenticated, email-verified user has the 'admin' role in allowedUsers
-    function isAdmin() {
-      return hasVerifiedEmail() &&
-             exists(/databases/$(database)/documents/allowedUsers/$(authEmail())) &&
-             get(/databases/$(database)/documents/allowedUsers/$(authEmail())).data.role == 'admin';
     }
 
     // ===============================================================
@@ -128,18 +109,15 @@ service cloud.firestore {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
     }
 
-    function isValidEmail(email) {
-      return email is string &&
-             email.size() <= 254 &&
-             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    // Validate nickname format: 3..24 chars, lowercase alphanumeric + '_' + '-'
+    function isValidNickname(nick) {
+      return nick is string &&
+             nick.size() >= 3 &&
+             nick.size() <= 24 &&
+             nick.matches("^[a-z0-9_-]{3,24}$");
     }
 
-    // Enforce lowercase, well-formed email as document ID in allowedUsers
-    function isValidEmailDocId(email) {
-      return isValidEmail(email) && email == email.lower();
-    }
-
-    // Validate ISO-8601 date string (format only) or Firestore timestamp
+    // Validate Firestore timestamp or ISO-8601 date string (format only, max 40 chars)
     function isValidTimestampOrDateString(val) {
       return val is timestamp ||
              (val is string &&
@@ -154,7 +132,7 @@ service cloud.firestore {
              (url == '' || url.matches("^https?://[^\\s]+$"));
     }
 
-    // Validate Cloudflare Tunnel / local dev backend URL
+    // Validate Cloudflare Tunnel / local dev backend URL (no whitespace)
     function isValidTunnelUrl(url) {
       return url is string &&
              url.size() <= 300 &&
@@ -168,12 +146,13 @@ service cloud.firestore {
       return font is string && font in ['anime-ace', 'cc-meanwhile'];
     }
 
+    // Validate positive image dimensions bounded to 20000px per axis
     function isValidImageSize(sizeMap) {
       return sizeMap is map &&
              sizeMap.keys().hasOnly(['w', 'h']) &&
              sizeMap.keys().hasAll(['w', 'h']) &&
-             sizeMap.w is number && sizeMap.w >= 0 && sizeMap.w <= 20000 &&
-             sizeMap.h is number && sizeMap.h >= 0 && sizeMap.h <= 50000;
+             sizeMap.w is number && sizeMap.w > 0 && sizeMap.w <= 20000 &&
+             sizeMap.h is number && sizeMap.h > 0 && sizeMap.h <= 20000;
     }
 
     function isValidBalloonsList(balloons) {
@@ -190,19 +169,36 @@ service cloud.firestore {
     // Domain Validators (Used in BOTH create and update rules)
     // ===============================================================
 
-    function isValidAllowedUser(data) {
-      return hasOnlyAllowedFields(data, ['role', 'displayName', 'addedAt']) &&
-             hasRequiredFields(data, ['role']) &&
-             data.role is string &&
-             data.role in ['admin', 'member'] &&
-             (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120)) &&
-             (!('addedAt' in data) || isValidTimestampOrDateString(data.addedAt));
+    function isValidUserProfile(data) {
+      return hasOnlyAllowedFields(data, [
+               'name', 'nickname', 'role', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(data, [
+               'name', 'nickname', 'role', 'createdAt', 'updatedAt'
+             ]) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             isValidNickname(data.nickname) &&
+             data.role is string && data.role in ['member', 'admin'] &&
+             isValidTimestampOrDateString(data.createdAt) &&
+             isValidTimestampOrDateString(data.updatedAt);
     }
 
-    // Preserve addedAt on update once it has been set
-    function isAddedAtUnchanged() {
-      return !('addedAt' in resource.data) ||
-             areImmutableFieldsUnchanged(['addedAt']);
+    function isValidUserSession(data) {
+      return hasOnlyAllowedFields(data, [
+               'sessionId', 'chapterId', 'chapterBaseFont',
+               'currentStep', 'imageSize', 'balloons', 'updatedAt'
+             ]) &&
+             hasRequiredFields(data, [
+               'sessionId', 'chapterId', 'chapterBaseFont',
+               'currentStep', 'imageSize', 'balloons', 'updatedAt'
+             ]) &&
+             data.sessionId is string && data.sessionId.size() >= 1 && data.sessionId.size() <= 100 &&
+             data.chapterId is string && data.chapterId.size() <= 200 &&
+             isValidBaseFont(data.chapterBaseFont) &&
+             data.currentStep is int && data.currentStep >= 1 && data.currentStep <= 4 &&
+             isValidImageSize(data.imageSize) &&
+             isValidBalloonsList(data.balloons) &&
+             isValidTimestampOrDateString(data.updatedAt);
     }
 
     function isValidBackendSettings(data) {
@@ -222,7 +218,7 @@ service cloud.firestore {
                'title', 'sourceUrl', 'baseFont', 'totalPages',
                'translatedCount', 'updatedAt', 'updatedBy'
              ]) &&
-             data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
              isValidOptionalHttpUrl(data.sourceUrl, 500) &&
              isValidBaseFont(data.baseFont) &&
              data.totalPages is int && data.totalPages >= 0 && data.totalPages <= 500 &&
@@ -241,7 +237,7 @@ service cloud.firestore {
                'sessionId', 'imageSize', 'balloons', 'updatedAt', 'updatedBy'
              ]) &&
              data.pageIndex is int && data.pageIndex >= 0 && data.pageIndex <= 500 &&
-             data.filename is string && data.filename.size() > 0 && data.filename.size() <= 200 &&
+             data.filename is string && data.filename.size() >= 1 && data.filename.size() <= 200 &&
              data.status is string && data.status in ['downloaded', 'translated'] &&
              isValidOptionalHttpUrl(data.chapterUrl, 500) &&
              data.sessionId is string && data.sessionId.size() <= 100 &&
@@ -251,96 +247,73 @@ service cloud.firestore {
              isValidUpdatedBy(data.updatedBy);
     }
 
-    function isValidUserSession(data) {
-      return hasOnlyAllowedFields(data, [
-               'sessionId', 'chapterId', 'chapterBaseFont',
-               'currentStep', 'imageSize', 'balloons', 'updatedAt'
-             ]) &&
-             hasRequiredFields(data, [
-               'sessionId', 'chapterId', 'chapterBaseFont',
-               'currentStep', 'imageSize', 'balloons', 'updatedAt'
-             ]) &&
-             data.sessionId is string && data.sessionId.size() <= 100 &&
-             data.chapterId is string && data.chapterId.size() <= 200 &&
-             isValidBaseFont(data.chapterBaseFont) &&
-             data.currentStep is int && data.currentStep >= 1 && data.currentStep <= 4 &&
-             isValidImageSize(data.imageSize) &&
-             isValidBalloonsList(data.balloons) &&
-             isValidTimestampOrDateString(data.updatedAt);
-    }
-
     // ===============================================================
     // Collection Rules
     // ===============================================================
 
-    // 1. Team allowlist & RBAC roles (contains email PII: no public/blanket list)
-    match /allowedUsers/{email} {
-      // Users with verified email may check only their own document (no enumeration);
-      // admins may get and list all allowlisted team members.
-      allow get: if (hasVerifiedEmail() && authEmail() == email) || isAdmin();
-      allow list: if isAdmin();
+    // 1. User profiles (owner-only get; no enumeration; no self-escalation to admin)
+    match /users/{uid} {
+      allow get: if isOwner(uid);
+      allow list: if false;
 
-      // Only admins can add, modify, or remove allowlisted users (zero self-escalation).
-      allow create: if isAdmin() &&
-                       isValidEmailDocId(email) &&
-                       isValidAllowedUser(request.resource.data);
-      allow update: if isAdmin() &&
-                       isValidEmailDocId(email) &&
-                       isValidAllowedUser(request.resource.data) &&
-                       isAddedAtUnchanged();
-      allow delete: if isAdmin();
-    }
+      allow create: if isOwner(uid) &&
+                       isValidUserProfile(request.resource.data) &&
+                       request.resource.data.role == 'member';
 
-    // 2. Shared backend Cloudflare Tunnel configuration
-    match /settings/backend {
-      allow read: if isTeamMember();
-      allow create: if isTeamMember() &&
-                       isValidBackendSettings(request.resource.data);
-      allow update: if isTeamMember() &&
-                       isValidBackendSettings(request.resource.data);
-      allow delete: if isAdmin();
-    }
+      allow update: if isOwner(uid) &&
+                       isValidUserProfile(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['role', 'nickname', 'createdAt']);
 
-    // 3. Shared team manga chapters
-    match /chapters/{chapterId} {
-      allow read: if isTeamMember();
-      allow create: if isTeamMember() &&
-                       chapterId.size() > 0 && chapterId.size() <= 200 &&
-                       isValidChapter(request.resource.data);
-      allow update: if isTeamMember() &&
-                       isValidChapter(request.resource.data);
-      allow delete: if isTeamMember();
+      allow delete: if false;
 
-      // 4. Per-page studio state subcollection
-      match /pages/{pageId} {
-        allow read: if isTeamMember();
-        // existsAfter prevents orphaned pages while still supporting atomic
-        // batch creation of a chapter together with its pages.
-        allow create: if isTeamMember() &&
-                         pageId.size() > 0 && pageId.size() <= 200 &&
-                         existsAfter(/databases/$(database)/documents/chapters/$(chapterId)) &&
-                         isValidChapterPage(request.resource.data);
-        allow update: if isTeamMember() &&
-                         existsAfter(/databases/$(database)/documents/chapters/$(chapterId)) &&
-                         isValidChapterPage(request.resource.data);
-        allow delete: if isTeamMember();
+      // 2. Personal per-user studio session sync
+      match /sessions/{sessionId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         uidUnchanged() &&
+                         sessionId.size() >= 1 && sessionId.size() <= 100 &&
+                         isValidUserSession(request.resource.data);
+        allow update: if isOwner(uid) &&
+                         uidNotModified() &&
+                         isValidUserSession(request.resource.data);
+        allow delete: if isOwner(uid);
       }
     }
 
-    // 5. Personal per-user studio session sync
-    // Note: Parent users/{uid} remains denied by default; only sessions are exposed to owner.
-    match /users/{uid}/sessions/{sessionId} {
-      allow read: if isOwner(uid) && isTeamMember();
-      allow create: if isOwner(uid) &&
-                       isTeamMember() &&
-                       uidUnchanged() &&
-                       sessionId.size() > 0 && sessionId.size() <= 100 &&
-                       isValidUserSession(request.resource.data);
-      allow update: if isOwner(uid) &&
-                       isTeamMember() &&
-                       uidNotModified() &&
-                       isValidUserSession(request.resource.data);
-      allow delete: if isOwner(uid) && isTeamMember();
+    // 3. Shared backend Cloudflare Tunnel configuration
+    match /settings/backend {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() &&
+                       isValidBackendSettings(request.resource.data);
+      allow update: if isSignedIn() &&
+                       isValidBackendSettings(request.resource.data);
+      allow delete: if false;
+    }
+
+    // 4. Shared manga chapters
+    match /chapters/{chapterId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() &&
+                       chapterId.size() >= 1 && chapterId.size() <= 200 &&
+                       isValidChapter(request.resource.data);
+      allow update: if isSignedIn() &&
+                       isValidChapter(request.resource.data);
+      allow delete: if isSignedIn();
+
+      // 5. Per-page studio state subcollection
+      match /pages/{pageId} {
+        allow read: if isSignedIn();
+        // existsAfter prevents orphaned pages while supporting atomic
+        // batch creation of a chapter together with its pages.
+        allow create: if isSignedIn() &&
+                         pageId.size() >= 1 && pageId.size() <= 200 &&
+                         existsAfter(/databases/$(database)/documents/chapters/$(chapterId)) &&
+                         isValidChapterPage(request.resource.data);
+        allow update: if isSignedIn() &&
+                         existsAfter(/databases/$(database)/documents/chapters/$(chapterId)) &&
+                         isValidChapterPage(request.resource.data);
+        allow delete: if isSignedIn();
+      }
     }
 
     // 6. Default deny for all other paths

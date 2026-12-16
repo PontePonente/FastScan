@@ -14,7 +14,7 @@ import {
 import { saveBackendTunnelUrl } from "@/utils/firestoreSync";
 
 export const Header: React.FC = () => {
-  const { firebaseEnabled, user, role, logout } = useAuth();
+  const { firebaseEnabled, user, profile, userLabel, logout } = useAuth();
   const [health, setHealth] = useState<BackendHealthResult>({ online: false });
   const [checking, setChecking] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
@@ -57,9 +57,9 @@ export const Header: React.FC = () => {
     try {
       setApiBaseUrl(urlInput);
       setBackendToken(tokenInput);
-      if (firebaseEnabled && user?.email && urlInput.trim()) {
-        await saveBackendTunnelUrl(urlInput.trim(), user.email);
-        setSaveFeedback("URL salvato e sincronizzato su Firestore per tutto il team!");
+      if (firebaseEnabled && user && urlInput.trim()) {
+        await saveBackendTunnelUrl(urlInput.trim(), userLabel);
+        setSaveFeedback("URL salvato e sincronizzato su Firestore!");
       } else {
         setSaveFeedback("Impostazioni Motore AI salvate in locale.");
       }
@@ -207,34 +207,25 @@ export const Header: React.FC = () => {
               </div>
             )}
 
-            {/* Profilo utente Google (quando Firebase Auth è attivo) */}
+            {/* Profilo utente registrato (Nome + @nickname) */}
             {firebaseEnabled && user && (
               <div className="flex items-center gap-2 pl-2 border-l border-gray-200">
-                {user.photoURL ? (
-                  <img
-                    src={user.photoURL}
-                    alt={user.displayName || user.email || "Utente"}
-                    className="w-8 h-8 rounded-full border border-indigo-200"
-                    referrerPolicy="no-referrer"
-                  />
-                ) : (
-                  <div className="w-8 h-8 rounded-full bg-indigo-100 text-indigo-700 font-bold text-xs flex items-center justify-center">
-                    {(user.email || "U")[0].toUpperCase()}
-                  </div>
-                )}
+                <div className="w-8 h-8 rounded-full bg-indigo-100 text-indigo-700 font-bold text-xs flex items-center justify-center uppercase">
+                  {(profile?.name || userLabel || "U")[0]}
+                </div>
                 <div className="hidden md:block leading-tight">
-                  <div className="text-xs font-bold text-gray-800 max-w-[120px] truncate">
-                    {user.displayName || user.email}
+                  <div className="text-xs font-bold text-gray-800 max-w-[130px] truncate">
+                    {profile?.name || user.displayName || userLabel}
                   </div>
-                  <div className="text-[10px] text-indigo-600 font-semibold uppercase">
-                    {role || "member"}
+                  <div className="text-[10px] text-indigo-600 font-semibold max-w-[130px] truncate">
+                    @{profile?.nickname || userLabel}
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={logout}
                   className="p-1.5 rounded-lg text-gray-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
-                  title="Esci dall'account Google"
+                  title="Esci dall'account"
                 >
                   <Icon icon="carbon:logout" className="w-4 h-4" />
                 </button>

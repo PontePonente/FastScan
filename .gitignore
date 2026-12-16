@@ -18,3 +18,5 @@
 
 *.bak
 *.bak2
+.vercel
+.env*

@@ -9,37 +9,63 @@ import {
   query,
   setDoc,
 } from "firebase/firestore";
-import { getFirebaseDb, isFirebaseConfigured } from "./firebase";
+import { getFirebaseDb, isFirebaseConfigured, normalizeNickname } from "./firebase";
 
-export interface TeamMembership {
-  allowed: boolean;
-  role: "admin" | "member" | null;
+export interface UserProfile {
+  name: string;
+  nickname: string;
+  role: "admin" | "member";
+  createdAt: string;
+  updatedAt: string;
 }
 
 /**
- * Verifica in Firestore se l'email appartiene alla collection `allowedUsers/{email}`.
+ * Crea il profilo utente in `users/{uid}` al momento della registrazione.
  */
-export async function checkFirestoreMembership(email: string): Promise<TeamMembership> {
+export async function createUserProfileInFirestore(
+  uid: string,
+  name: string,
+  nickname: string
+): Promise<UserProfile> {
+  const now = new Date().toISOString();
+  const profile: UserProfile = {
+    name: name.trim().slice(0, 80),
+    nickname: normalizeNickname(nickname).slice(0, 24),
+    role: "member",
+    createdAt: now,
+    updatedAt: now,
+  };
   const db = getFirebaseDb();
-  if (!db || !email) return { allowed: false, role: null };
+  if (!db || !isFirebaseConfigured || !uid) return profile;
+  await setDoc(doc(db, "users", uid), profile);
+  return profile;
+}
+
+/**
+ * Carica il profilo utente da `users/{uid}`.
+ */
+export async function loadUserProfileFromFirestore(uid: string): Promise<UserProfile | null> {
+  const db = getFirebaseDb();
+  if (!db || !isFirebaseConfigured || !uid) return null;
   try {
-    const cleanEmail = email.trim().toLowerCase();
-    const ref = doc(db, "allowedUsers", cleanEmail);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      return { allowed: false, role: null };
-    }
-    const data = snap.data();
-    const role = data?.role === "admin" ? "admin" : "member";
-    return { allowed: true, role };
+    const snap = await getDoc(doc(db, "users", uid));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      name: String(d.name || ""),
+      nickname: String(d.nickname || ""),
+      role: d.role === "admin" ? "admin" : "member",
+      createdAt: String(d.createdAt || ""),
+      updatedAt: String(d.updatedAt || ""),
+    };
   } catch (err) {
-    console.warn("[Firestore] Membership check failed:", err);
-    return { allowed: false, role: null };
+    console.warn("[Firestore] loadUserProfile error:", err);
+    return null;
   }
 }
 
 /**
- * Ascolta in tempo reale l'URL del Cloudflare Tunnel salvato dal team in `settings/backend`.
+ * Ascolta in tempo reale l'URL del Cloudflare Tunnel salvato in `settings/backend`.
  */
 export function subscribeBackendTunnelUrl(
   onUpdate: (tunnelUrl: string, updatedBy?: string) => void
@@ -64,16 +90,16 @@ export function subscribeBackendTunnelUrl(
 }
 
 /**
- * Salva l'URL del Cloudflare Tunnel su Firestore per tutto il team.
+ * Salva l'URL del Cloudflare Tunnel su Firestore.
  */
-export async function saveBackendTunnelUrl(tunnelUrl: string, userEmail: string): Promise<void> {
+export async function saveBackendTunnelUrl(tunnelUrl: string, updatedBy: string): Promise<void> {
   const db = getFirebaseDb();
   if (!db || !isFirebaseConfigured) return;
   const ref = doc(db, "settings", "backend");
   await setDoc(ref, {
     tunnelUrl: tunnelUrl.trim().replace(/\/+$/, ""),
     updatedAt: new Date().toISOString(),
-    updatedBy: userEmail.trim().toLowerCase(),
+    updatedBy: (updatedBy || "user").trim().slice(0, 120),
   });
 }
 

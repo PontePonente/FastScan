@@ -111,7 +111,7 @@ async function parseJsonResponse(res: Response, fallbackErrMsg: string = "Errore
 }
 
 export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose }) => {
-  const { firebaseEnabled, user } = useAuth();
+  const { firebaseEnabled, user, userLabel } = useAuth();
   const [, setApiConfigTick] = useState(0);
   useEffect(() => subscribeApiConfig(() => setApiConfigTick((t) => t + 1)), []);
 
@@ -719,7 +719,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
           );
           return existing || np;
         });
-        if (firebaseEnabled && user?.email) {
+        if (firebaseEnabled && user) {
           const chId = makeChapterDocId(chapterUrlInput.trim(), data.title || "Capitolo");
           saveChapterMetaToFirestore(chId, {
             title: data.title || "Capitolo",
@@ -728,7 +728,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
             totalPages: merged.length,
             translatedCount: merged.filter((p) => p.status === "translated").length,
             updatedAt: new Date().toISOString(),
-            updatedBy: user.email,
+            updatedBy: userLabel,
           }).catch(() => {});
         }
         return merged;
@@ -821,12 +821,12 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
     if (!sessionId || !finalImageUrl) return;
     const cleanUrl = finalImageUrl.split("?")[0];
 
-    if (firebaseEnabled && user?.email) {
+    if (firebaseEnabled && user) {
       const activePage = chapterPages.find((p) => p.id === activeEditingPageId || p.sessionId === sessionId);
       const sourceUrl = activePage?.chapterUrl || chapterUrlInput.trim() || "";
       const chId = makeChapterDocId(sourceUrl, chapterTitle || "Capitolo");
       const pageIdx = activePage?.pageIndex ?? Math.max(0, chapterPages.length);
-      const userEmail = user.email;
+      const authorName = userLabel;
       const translatedNow = chapterPages.filter((p) => p.status === "translated" || p.id === activeEditingPageId).length;
       (async () => {
         try {
@@ -838,7 +838,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
             totalPages: Math.max(chapterPages.length, 1),
             translatedCount: Math.max(translatedNow, 1),
             updatedAt: new Date().toISOString(),
-            updatedBy: userEmail,
+            updatedBy: authorName,
           });
           await savePageStateToFirestore(chId, pageIdx, {
             pageIndex: pageIdx,
@@ -849,7 +849,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
             imageSize,
             balloons,
             updatedAt: new Date().toISOString(),
-            updatedBy: userEmail,
+            updatedBy: authorName,
           });
         } catch {}
       })();

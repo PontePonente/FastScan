@@ -1,48 +1,83 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from "react";
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from "firebase/auth";
 import {
-  getAllowedEmailsFromEnv,
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signOut,
+  updateProfile,
+  type User,
+} from "firebase/auth";
+import {
+  authEmailToNickname,
   getFirebaseAuth,
-  googleProvider,
   isFirebaseConfigured,
+  isValidNickname,
+  nicknameToAuthEmail,
+  normalizeNickname,
 } from "@/utils/firebase";
-import { checkFirestoreMembership, subscribeBackendTunnelUrl } from "@/utils/firestoreSync";
+import {
+  createUserProfileInFirestore,
+  loadUserProfileFromFirestore,
+  subscribeBackendTunnelUrl,
+  type UserProfile,
+} from "@/utils/firestoreSync";
 import { setApiBaseUrl } from "@/utils/api";
 
 interface AuthContextValue {
   firebaseEnabled: boolean;
   user: User | null;
-  role: "admin" | "member" | null;
-  isAuthorized: boolean;
+  profile: UserProfile | null;
+  userLabel: string;
   authLoading: boolean;
   authError: string | null;
-  signInWithGoogle: () => Promise<void>;
+  clearAuthError: () => void;
+  registerWithNickname: (name: string, nickname: string, password: string, confirmPassword: string) => Promise<void>;
+  loginWithNickname: (nickname: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue>({
   firebaseEnabled: false,
   user: null,
-  role: null,
-  isAuthorized: true,
+  profile: null,
+  userLabel: "locale",
   authLoading: false,
   authError: null,
-  signInWithGoogle: async () => {},
+  clearAuthError: () => {},
+  registerWithNickname: async () => {},
+  loginWithNickname: async () => {},
   logout: async () => {},
 });
 
 export const useAuth = () => useContext(AuthContext);
 
+function mapFirebaseAuthError(code?: string, fallback?: string): string {
+  switch (code) {
+    case "auth/email-already-in-use":
+      return "Questo nickname è già registrato. Scegline un altro oppure accedi.";
+    case "auth/invalid-credential":
+    case "auth/wrong-password":
+    case "auth/user-not-found":
+      return "Nickname o password non corretti.";
+    case "auth/weak-password":
+      return "La password deve contenere almeno 6 caratteri.";
+    case "auth/too-many-requests":
+      return "Troppi tentativi falliti. Riprova tra qualche minuto.";
+    case "auth/operation-not-allowed":
+      return "Attiva il metodo 'Email/Password' in Firebase Console → Authentication → Sign-in method.";
+    default:
+      return fallback || "Errore di autenticazione. Riprova.";
+  }
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
-  const [role, setRole] = useState<"admin" | "member" | null>(null);
-  const [isAuthorized, setIsAuthorized] = useState<boolean>(!isFirebaseConfigured);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(isFirebaseConfigured);
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isFirebaseConfigured) {
-      setIsAuthorized(true);
       setAuthLoading(false);
       return;
     }
@@ -62,42 +97,33 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       setUser(fbUser);
-      setAuthError(null);
 
       if (!fbUser) {
-        setIsAuthorized(false);
-        setRole(null);
+        setProfile(null);
         setAuthLoading(false);
         return;
       }
 
-      setAuthLoading(true);
-      const email = (fbUser.email || "").trim().toLowerCase();
-      const envAllowed = getAllowedEmailsFromEnv();
-
-      // 1. Controlla Firestore `allowedUsers/{email}` (enforcement lato server con Firestore Rules)
-      const membership = await checkFirestoreMembership(email);
-
-      if (membership.allowed) {
-        setIsAuthorized(true);
-        setRole(membership.role);
-        // Sincronizza in tempo reale l'URL del Motore AI condiviso dal team
-        unsubTunnel = subscribeBackendTunnelUrl((tunnelUrl) => {
-          if (tunnelUrl) {
-            setApiBaseUrl(tunnelUrl);
-          }
-        });
-      } else if (envAllowed.length > 0 && envAllowed.includes(email)) {
-        // Fallback se l'utente ha configurato VITE_ALLOWED_EMAILS ma deve ancora creare allowedUsers in Firestore
-        setIsAuthorized(true);
-        setRole("admin");
+      const loaded = await loadUserProfileFromFirestore(fbUser.uid);
+      if (loaded) {
+        setProfile(loaded);
       } else {
-        setIsAuthorized(false);
-        setRole(null);
-        setAuthError(
-          `L'account ${email || "(senza email)"} non è nella lista del team autorizzato. Aggiungilo in Firestore → collection "allowedUsers" con ID "${email}" e campo role: "admin".`
-        );
+        const fallbackNick = authEmailToNickname(fbUser.email) || fbUser.uid.slice(0, 8);
+        setProfile({
+          name: fbUser.displayName || fallbackNick,
+          nickname: fallbackNick,
+          role: "member",
+          createdAt: "",
+          updatedAt: "",
+        });
       }
+
+      // Sincronizza in tempo reale l'URL del Motore AI condiviso su Firestore
+      unsubTunnel = subscribeBackendTunnelUrl((tunnelUrl) => {
+        if (tunnelUrl) {
+          setApiBaseUrl(tunnelUrl);
+        }
+      });
 
       setAuthLoading(false);
     });
@@ -108,20 +134,76 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, []);
 
-  const signInWithGoogle = useCallback(async () => {
-    const auth = getFirebaseAuth();
-    if (!auth) return;
-    setAuthError(null);
-    try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (err: any) {
-      if (err?.code === "auth/unauthorized-domain") {
-        setAuthError(
-          "Dominio non autorizzato in Firebase Auth. Aggiungi questo dominio su Firebase Console → Authentication → Settings → Authorized domains."
-        );
-      } else if (err?.code !== "auth/popup-closed-by-user") {
-        setAuthError(err?.message || "Errore durante l'accesso con Google.");
+  const clearAuthError = useCallback(() => setAuthError(null), []);
+
+  const registerWithNickname = useCallback(
+    async (name: string, nickname: string, password: string, confirmPassword: string) => {
+      setAuthError(null);
+      const cleanName = name.trim();
+      const cleanNick = normalizeNickname(nickname);
+
+      if (cleanName.length < 2) {
+        setAuthError("Inserisci il tuo nome (almeno 2 caratteri).");
+        return;
       }
+      if (!isValidNickname(cleanNick)) {
+        setAuthError("Il nickname deve avere 3–24 caratteri (solo lettere, numeri, _ o -).");
+        return;
+      }
+      if (password.length < 6) {
+        setAuthError("La password deve avere almeno 6 caratteri.");
+        return;
+      }
+      if (password !== confirmPassword) {
+        setAuthError("Le due password non coincidono.");
+        return;
+      }
+
+      const auth = getFirebaseAuth();
+      if (!auth) {
+        setAuthError("Firebase non è configurato.");
+        return;
+      }
+
+      try {
+        const cred = await createUserWithEmailAndPassword(auth, nicknameToAuthEmail(cleanNick), password);
+        await updateProfile(cred.user, { displayName: cleanName });
+        try {
+          const createdProfile = await createUserProfileInFirestore(cred.user.uid, cleanName, cleanNick);
+          setProfile(createdProfile);
+        } catch (fsErr) {
+          console.warn("[Firestore] Impossibile salvare profilo utente:", fsErr);
+        }
+      } catch (err: any) {
+        setAuthError(mapFirebaseAuthError(err?.code, err?.message));
+      }
+    },
+    []
+  );
+
+  const loginWithNickname = useCallback(async (nickname: string, password: string) => {
+    setAuthError(null);
+    const cleanNick = normalizeNickname(nickname);
+
+    if (!isValidNickname(cleanNick)) {
+      setAuthError("Inserisci un nickname valido (3–24 caratteri).");
+      return;
+    }
+    if (!password) {
+      setAuthError("Inserisci la password.");
+      return;
+    }
+
+    const auth = getFirebaseAuth();
+    if (!auth) {
+      setAuthError("Firebase non è configurato.");
+      return;
+    }
+
+    try {
+      await signInWithEmailAndPassword(auth, nicknameToAuthEmail(cleanNick), password);
+    } catch (err: any) {
+      setAuthError(mapFirebaseAuthError(err?.code, err?.message));
     }
   }, []);
 
@@ -131,16 +213,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     await signOut(auth);
   }, []);
 
+  const userLabel =
+    profile?.nickname ||
+    authEmailToNickname(user?.email) ||
+    user?.displayName ||
+    user?.uid ||
+    "locale";
+
   return (
     <AuthContext.Provider
       value={{
         firebaseEnabled: isFirebaseConfigured,
         user,
-        role,
-        isAuthorized,
+        profile,
+        userLabel,
         authLoading,
         authError,
-        signInWithGoogle,
+        clearAuthError,
+        registerWithNickname,
+        loginWithNickname,
         logout,
       }}
     >
