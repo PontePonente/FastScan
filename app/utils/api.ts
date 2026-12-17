@@ -1,4 +1,5 @@
-// Gestione centralizzata dell'URL del Motore AI (PC locale via Cloudflare Tunnel o proxy Vite locale)
+// Gestione centralizzata della modalita' Cloud (Vercel Serverless + Gemini API)
+// con supporto opzionale al PC locale (Vite proxy su localhost o Cloudflare Tunnel)
 
 const LS_API_URL = "fastscanai_backend_url_v1";
 const LS_API_TOKEN = "fastscanai_backend_token_v1";
@@ -46,8 +47,16 @@ export function getApiBaseUrl(): string {
   if (envUrl && envUrl.trim()) {
     return normalizeBaseUrl(envUrl);
   }
-  // In locale su Vite dev server usa "" (proxy /api -> 127.0.0.1:8000)
   return "";
+}
+
+/**
+ * True quando la piattaforma gira in modalita' 100% Cloud autonoma su Vercel
+ * (usando Vercel Serverless API + Gemini Vision/Image + HTML5 Canvas, ZERO .bat locale!).
+ */
+export function isCloudStandaloneMode(): boolean {
+  if (getApiBaseUrl()) return false; // Se l'utente ha impostato esplicitamente un tunnel PC locale
+  return !isRunningOnLocalhost();
 }
 
 export function setApiBaseUrl(url: string) {
@@ -81,11 +90,6 @@ export function setBackendToken(token: string) {
   notifyListeners();
 }
 
-/**
- * Converte un path relativo (es. "/api/workflow/image/abc/clean") in URL completo
- * verso il backend remoto (Cloudflare Tunnel) quando configurato, oppure relativo su Vite locale.
- * Aggiunge automaticamente ?token=... per i tag <img> se e' impostato un token di sicurezza.
- */
 export function apiUrl(path: string, includeTokenInQuery: boolean = true): string {
   if (!path) return "";
   if (path.startsWith("blob:") || path.startsWith("data:")) {
@@ -99,7 +103,7 @@ export function apiUrl(path: string, includeTokenInQuery: boolean = true): strin
     resolved = base ? `${base}${cleanPath}` : cleanPath;
   }
 
-  if (includeTokenInQuery) {
+  if (includeTokenInQuery && !isCloudStandaloneMode()) {
     const token = getBackendToken();
     if (token && !resolved.includes("token=")) {
       const sep = resolved.includes("?") ? "&" : "?";
@@ -110,16 +114,14 @@ export function apiUrl(path: string, includeTokenInQuery: boolean = true): strin
   return resolved;
 }
 
-/**
- * Wrapper fetch che instrada automaticamente verso il Motore AI (locale o Cloudflare Tunnel)
- * e allega l'header X-FastScan-Token se configurato.
- */
 export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const url = apiUrl(path, false);
   const headers = new Headers(init.headers || {});
-  const token = getBackendToken();
-  if (token) {
-    headers.set("X-FastScan-Token", token);
+  if (!isCloudStandaloneMode()) {
+    const token = getBackendToken();
+    if (token) {
+      headers.set("X-FastScan-Token", token);
+    }
   }
   return fetch(url, {
     ...init,
@@ -129,6 +131,8 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
 
 export interface BackendHealthResult {
   online: boolean;
+  mode?: "cloud" | "local" | "tunnel";
+  geminiConfigured?: boolean;
   tokenRequired?: boolean;
   error?: string;
 }
@@ -136,20 +140,24 @@ export interface BackendHealthResult {
 export async function checkBackendHealth(overrideUrl?: string): Promise<BackendHealthResult> {
   try {
     const base = overrideUrl !== undefined ? normalizeBaseUrl(overrideUrl) : getApiBaseUrl();
-    if (!base && !isRunningOnLocalhost()) {
-      return { online: false, error: "URL Motore AI (Cloudflare Tunnel) non configurato" };
-    }
     const target = base ? `${base}/api/health` : "/api/health";
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
+    const timer = setTimeout(() => controller.abort(), 8000);
     const res = await fetch(target, { signal: controller.signal });
     clearTimeout(timer);
     if (!res.ok) {
       return { online: false, error: `HTTP ${res.status}` };
     }
     const data = await res.json();
+    const detectedMode: "cloud" | "local" | "tunnel" = base
+      ? "tunnel"
+      : data?.mode === "cloud"
+      ? "cloud"
+      : "local";
     return {
       online: data?.status === "ok",
+      mode: detectedMode,
+      geminiConfigured: data?.geminiConfigured,
       tokenRequired: Boolean(data?.token_required),
     };
   } catch (err: any) {

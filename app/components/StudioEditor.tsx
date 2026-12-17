@@ -1,7 +1,19 @@
 ﻿import React, { useState, useRef, useCallback, useEffect } from "react";
 import { Icon } from "@iconify/react";
 import JSZip from "jszip";
-import { apiFetch, apiUrl, subscribeApiConfig } from "@/utils/api";
+import { apiFetch, apiUrl, isCloudStandaloneMode, subscribeApiConfig } from "@/utils/api";
+import {
+  applyWhitePolygonToImage,
+  autoCleanWhiteBalloons,
+  compositeRedrawIntoClean,
+  descrambleBlobIfNeeded,
+  drawAnnotatedImage,
+  extractLassoCropForGemini,
+  formatTextToOvalClient,
+  loadImageElement,
+  prepareImageForGeminiVision,
+  renderBalloonsOnCleanCanvas,
+} from "@/utils/canvasEngine";
 import { useAuth } from "@/context/AuthContext";
 import {
   makeChapterDocId,
@@ -73,6 +85,7 @@ interface BalloonData {
   alignment: "center" | "left" | "right";
   font_style?: "regular" | "italic" | "bold";
   font_family?: FontFamily;
+  is_white_balloon?: boolean;
 }
 
 interface ChapterPage {
@@ -85,6 +98,8 @@ interface ChapterPage {
   pageIndex?: number;
   chapterUrl?: string;
   sourceType?: "upload" | "url";
+  src?: string;
+  isScrambled?: boolean;
 }
 
 interface StudioEditorProps {
@@ -126,6 +141,8 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
   const [inlineEditingId, setInlineEditingId] = useState<number | null>(null);
   const [imageSize, setImageSize] = useState<{ w: number; h: number }>({ w: 800, h: 1200 });
   const [showCleanCompare, setShowCleanCompare] = useState(false);
+  const [annotatedImageUrl, setAnnotatedImageUrl] = useState<string | null>(null);
+  const [cleanImageUrl, setCleanImageUrl] = useState<string | null>(null);
   const [finalImageUrl, setFinalImageUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [displayScale, setDisplayScale] = useState<number>(0.5);
@@ -207,7 +224,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
         balloons,
         imageSize,
         currentStep,
-        finalImageUrl,
+        finalImageUrl: finalImageUrl && finalImageUrl.startsWith("data:") ? null : finalImageUrl,
         chapterBaseFont,
       }));
     } catch {}
@@ -231,7 +248,8 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
   // ─── Salvataggio automatico capitolo in localStorage ──────────────────
   useEffect(() => {
     try {
-      localStorage.setItem(LS_CHAPTER, JSON.stringify(chapterPages));
+      const safePages = chapterPages.map((p) => (p.url.startsWith("data:") ? { ...p, url: p.src ? `/api/chapter-page?src=${encodeURIComponent(p.src)}&referer=${encodeURIComponent(p.chapterUrl || "")}` : "" } : p));
+      localStorage.setItem(LS_CHAPTER, JSON.stringify(safePages));
     } catch {}
   }, [chapterPages]);
 
@@ -332,6 +350,24 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
   const handleFormatOval = async (id: number) => {
     const b = balloons.find((item) => item.id === id);
     if (!b || !b.translation) return;
+    if (isCloudStandaloneMode()) {
+      const formatted = formatTextToOvalClient(
+        b.translation,
+        b.w,
+        b.h,
+        b.font_size,
+        b.font_style || "regular",
+        b.font_family || chapterBaseFont
+      );
+      setBalloons((prev) =>
+        prev.map((item) =>
+          item.id === id
+            ? { ...item, translation: formatted.text || item.translation, font_size: Math.max(4, formatted.font_size) }
+            : item
+        )
+      );
+      return;
+    }
     try {
       const res = await apiFetch("/api/workflow/format_oval", {
         method: "POST",
@@ -424,6 +460,65 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
     window.addEventListener("mouseup", onMouseUp);
   }, [imageSize]);
 
+  // ─── Helper Cloud Mode: Analisi Gemini Vision + Pulizia Canvas locale ──
+  const runCloudAnalysis = async (imgFile: File, baseFont: BaseFontFamily) => {
+    const imgEl = await loadImageElement(imgFile);
+    const prepared = prepareImageForGeminiVision(imgEl);
+
+    const res = await apiFetch("/api/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        imageBase64: prepared.base64,
+        mimeType: prepared.mimeType,
+        imageWidth: prepared.originalWidth,
+        imageHeight: prepared.originalHeight,
+        fontFamily: baseFont,
+      }),
+    });
+
+    const data = await parseJsonResponse(res, "Errore durante l'analisi Gemini Vision");
+    if (!data.success) {
+      throw new Error(data.error || "Errore durante l'analisi Gemini Vision.");
+    }
+
+    const rawBalloons: BalloonData[] = (data.balloons || []).map((b: any) => {
+      const formatted = formatTextToOvalClient(
+        b.translation || "",
+        b.w,
+        b.h,
+        b.font_size || 18,
+        b.font_style || "regular",
+        baseFont
+      );
+      return {
+        ...b,
+        translation: formatted.text || b.translation || "",
+        font_size: Math.max(8, formatted.font_size || b.font_size || 16),
+        font_family: baseFont,
+      };
+    });
+
+    const annotatedUrl = drawAnnotatedImage(imgEl, rawBalloons);
+    const cleanUrl = autoCleanWhiteBalloons(imgEl, rawBalloons);
+    const newSessionId = `cloud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+
+    setSessionId(newSessionId);
+    setAnnotatedImageUrl(annotatedUrl);
+    setCleanImageUrl(cleanUrl);
+    setBalloons(rawBalloons);
+    setImageSize({ w: prepared.originalWidth, h: prepared.originalHeight });
+    setCurrentStep(1);
+    setFinalImageUrl(null);
+    setSessionRestored(false);
+    setBulkScriptText("");
+    setScriptApplied(false);
+    setCleanImageKey(Date.now());
+    if (rawBalloons.length > 0) {
+      setSelectedBalloonId(rawBalloons[0].id);
+    }
+  };
+
   // ─── STEP 1: Analisi OCR + Traduzione ────────────────────────────────
   const handleStartAnalysis = async () => {
     if (!file) return;
@@ -433,6 +528,11 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
     try {
       const detectedBaseFont = detectChapterBaseFont(chapterUrlInput || undefined, chapterTitle || undefined, file.name);
       setChapterBaseFont(detectedBaseFont);
+
+      if (isCloudStandaloneMode()) {
+        await runCloudAnalysis(file, detectedBaseFont);
+        return;
+      }
 
       const formData = new FormData();
       formData.append("image", file);
@@ -451,6 +551,8 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
         throw new Error(data.error || "Errore durante l'analisi della pagina.");
       }
 
+      setAnnotatedImageUrl(null);
+      setCleanImageUrl(null);
       setSessionId(data.session_id);
       setBalloons(data.balloons || []);
       setImageSize({ w: data.image_width, h: data.image_height });
@@ -475,7 +577,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
     setIsMatchingScript(true);
     setError(null);
     try {
-      const res = await apiFetch("/api/workflow/match_script", {
+      const res = await apiFetch(isCloudStandaloneMode() ? "/api/match-script" : "/api/workflow/match_script", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -556,6 +658,45 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
     setIsInpaintingArea(true);
     setError(null);
     try {
+      if (isCloudStandaloneMode()) {
+        if (!cleanImageUrl) {
+          throw new Error("Immagine pulita non caricata in memoria.");
+        }
+        if (mode === "white") {
+          const updated = await applyWhitePolygonToImage(cleanImageUrl, lassoPoints);
+          setCleanImageUrl(updated);
+        } else {
+          const { cropBase64, maskedCropBase64, cropRect } = await extractLassoCropForGemini(
+            cleanImageUrl,
+            lassoPoints
+          );
+          const res = await apiFetch("/api/redraw", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              cropBase64,
+              maskedCropBase64,
+              mimeType: "image/png",
+            }),
+          });
+          const data = await parseJsonResponse(res, "Errore durante il Redraw Gemini AI");
+          if (!data.success || !data.imageDataUrl) {
+            throw new Error(data.error || "Gemini Image non ha restituito un'immagine ricostruita.");
+          }
+          const composited = await compositeRedrawIntoClean(
+            cleanImageUrl,
+            lassoPoints,
+            data.imageDataUrl,
+            cropRect
+          );
+          setCleanImageUrl(composited);
+        }
+        setCleanImageKey(Date.now());
+        setLassoPoints([]);
+        setIsLassoActive(false);
+        return;
+      }
+
       const res = await apiFetch("/api/workflow/inpaint_area", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -645,6 +786,16 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
     setError(null);
 
     try {
+      if (isCloudStandaloneMode()) {
+        if (!cleanImageUrl) {
+          throw new Error("Immagine pulita non disponibile in memoria.");
+        }
+        const renderedDataUrl = await renderBalloonsOnCleanCanvas(cleanImageUrl, balloons);
+        setFinalImageUrl(renderedDataUrl);
+        setCurrentStep(4);
+        return;
+      }
+
       const res = await apiFetch("/api/workflow/render", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -675,7 +826,8 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
     setError(null);
 
     try {
-      const res = await apiFetch("/api/download-chapter-info", {
+      const cloudMode = isCloudStandaloneMode();
+      const res = await apiFetch(cloudMode ? "/api/chapter-info" : "/api/download-chapter-info", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: chapterUrlInput.trim() }),
@@ -696,7 +848,10 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
       const newChapterPages: ChapterPage[] = fetchedPages.map((p: any, idx: number) => {
         const pIndex = typeof p.index === "number" ? p.index : idx;
         const pNum = pIndex + 1;
-        const imgUrl = `/api/download-chapter-page?url=${encodeURIComponent(chapterUrlInput.trim())}&page_index=${pIndex}`;
+        const imgUrl =
+          cloudMode && p.src
+            ? `/api/chapter-page?src=${encodeURIComponent(p.src)}&referer=${encodeURIComponent(chapterUrlInput.trim())}`
+            : `/api/download-chapter-page?url=${encodeURIComponent(chapterUrlInput.trim())}&page_index=${pIndex}`;
         return {
           id: `url_${chapterUrlInput.trim()}_${pIndex}`,
           url: imgUrl,
@@ -707,6 +862,8 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
           pageIndex: pIndex,
           chapterUrl: chapterUrlInput.trim(),
           sourceType: "url" as const,
+          src: p.src,
+          isScrambled: Boolean(p.is_scrambled),
         };
       });
 
@@ -749,9 +906,17 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
     try {
       setActiveEditingPageId(page.id);
 
-      // Scarica il blob dell'immagine
+      // Scarica il blob dell'immagine (con descramble automatico lato browser in Cloud Mode)
+      const cloudMode = isCloudStandaloneMode();
       let imgBlob: Blob;
-      if (page.sourceType === "url" && page.chapterUrl !== undefined && page.pageIndex !== undefined) {
+      if (cloudMode && page.src) {
+        const res = await apiFetch(
+          `/api/chapter-page?src=${encodeURIComponent(page.src)}&referer=${encodeURIComponent(page.chapterUrl || "")}`
+        );
+        if (!res.ok) throw new Error("Errore recupero immagine della pagina dal proxy cloud.");
+        const rawBlob = await res.blob();
+        imgBlob = await descrambleBlobIfNeeded(rawBlob, Boolean(page.isScrambled));
+      } else if (!cloudMode && page.sourceType === "url" && page.chapterUrl !== undefined && page.pageIndex !== undefined) {
         const res = await apiFetch(
           `/api/download-chapter-page?url=${encodeURIComponent(page.chapterUrl)}&page_index=${page.pageIndex}`
         );
@@ -760,7 +925,8 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
       } else {
         const res = await apiFetch(page.url);
         if (!res.ok) throw new Error("Errore recupero immagine dal server.");
-        imgBlob = await res.blob();
+        const rawBlob = await res.blob();
+        imgBlob = cloudMode ? await descrambleBlobIfNeeded(rawBlob, Boolean(page.isScrambled)) : rawBlob;
       }
 
       const newFile = new File([imgBlob], page.filename, { type: "image/jpeg" });
@@ -783,28 +949,34 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
       );
       setChapterBaseFont(detectedBaseFont);
 
-      const formData = new FormData();
-      formData.append("image", newFile);
-      formData.append("font_family", detectedBaseFont);
-      formData.append("config", JSON.stringify({
-        translator: { translator: "gemini", target_lang: "ITA" }
-      }));
+      if (cloudMode) {
+        await runCloudAnalysis(newFile, detectedBaseFont);
+      } else {
+        const formData = new FormData();
+        formData.append("image", newFile);
+        formData.append("font_family", detectedBaseFont);
+        formData.append("config", JSON.stringify({
+          translator: { translator: "gemini", target_lang: "ITA" }
+        }));
 
-      const res = await apiFetch("/api/workflow/analyze", {
-        method: "POST",
-        body: formData,
-      });
+        const res = await apiFetch("/api/workflow/analyze", {
+          method: "POST",
+          body: formData,
+        });
 
-      const data = await parseJsonResponse(res, "Errore durante l'analisi della pagina");
-      if (!data.success) {
-        throw new Error(data.error || "Errore durante l'analisi della pagina.");
-      }
+        const data = await parseJsonResponse(res, "Errore durante l'analisi della pagina");
+        if (!data.success) {
+          throw new Error(data.error || "Errore durante l'analisi della pagina.");
+        }
 
-      setSessionId(data.session_id);
-      setBalloons(data.balloons || []);
-      setImageSize({ w: data.image_width, h: data.image_height });
-      if (data.balloons && data.balloons.length > 0) {
-        setSelectedBalloonId(data.balloons[0].id);
+        setAnnotatedImageUrl(null);
+        setCleanImageUrl(null);
+        setSessionId(data.session_id);
+        setBalloons(data.balloons || []);
+        setImageSize({ w: data.image_width, h: data.image_height });
+        if (data.balloons && data.balloons.length > 0) {
+          setSelectedBalloonId(data.balloons[0].id);
+        }
       }
 
       window.scrollTo({ top: 0, behavior: "smooth" });
@@ -924,16 +1096,23 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
   const handleDownloadGalleryPage = async (page: ChapterPage) => {
     try {
       let imageUrl: string;
+      const cloudMode = isCloudStandaloneMode();
       if (page.status === "translated") {
         imageUrl = page.url;
-      } else if (page.sourceType === "url" && page.chapterUrl !== undefined && page.pageIndex !== undefined) {
+      } else if (cloudMode && page.src) {
+        imageUrl = `/api/chapter-page?src=${encodeURIComponent(page.src)}&referer=${encodeURIComponent(page.chapterUrl || "")}`;
+      } else if (!cloudMode && page.sourceType === "url" && page.chapterUrl !== undefined && page.pageIndex !== undefined) {
         imageUrl = `/api/download-chapter-page?url=${encodeURIComponent(page.chapterUrl)}&page_index=${page.pageIndex}`;
       } else {
         imageUrl = page.url;
       }
       const res = await apiFetch(imageUrl);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const blob = await res.blob();
+      const rawBlob = await res.blob();
+      const blob =
+        cloudMode && page.status !== "translated"
+          ? await descrambleBlobIfNeeded(rawBlob, Boolean(page.isScrambled))
+          : rawBlob;
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -978,17 +1157,24 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
       for (let i = 0; i < chapterPages.length; i++) {
         const page = chapterPages[i];
         try {
+          const cloudMode = isCloudStandaloneMode();
           let imageUrl: string;
           if (page.status === "translated") {
             imageUrl = page.url;
-          } else if (page.sourceType === "url" && page.chapterUrl !== undefined && page.pageIndex !== undefined) {
+          } else if (cloudMode && page.src) {
+            imageUrl = `/api/chapter-page?src=${encodeURIComponent(page.src)}&referer=${encodeURIComponent(page.chapterUrl || "")}`;
+          } else if (!cloudMode && page.sourceType === "url" && page.chapterUrl !== undefined && page.pageIndex !== undefined) {
             imageUrl = `/api/download-chapter-page?url=${encodeURIComponent(page.chapterUrl)}&page_index=${page.pageIndex}`;
           } else {
             imageUrl = page.url;
           }
           const response = await apiFetch(imageUrl);
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          const blob = await response.blob();
+          const rawBlob = await response.blob();
+          const blob =
+            cloudMode && page.status !== "translated"
+              ? await descrambleBlobIfNeeded(rawBlob, Boolean(page.isScrambled))
+              : rawBlob;
           const arrayBuffer = await blob.arrayBuffer();
           const pageNum = page.pageIndex !== undefined ? page.pageIndex + 1 : i + 1;
           const filename = `pag_${String(pageNum).padStart(3, "0")}.jpg`;
@@ -1043,6 +1229,8 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
     localStorage.removeItem(LS_SESSION);
     setSessionId(null);
     setBalloons([]);
+    setAnnotatedImageUrl(null);
+    setCleanImageUrl(null);
     setFinalImageUrl(null);
     setCurrentStep(1);
     setFile(null);
@@ -1224,7 +1412,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                   {currentStep === 1 && "Fase 1: Bounding Box Rossi Rilevati"}
                   {currentStep === 2 && (
                     <>
-                      <span>Fase 2: Pagina Pulita (Inpainting LaMa)</span>
+                      <span>{isCloudStandaloneMode() ? "Fase 2: Pagina Pulita (Cloud AI)" : "Fase 2: Pagina Pulita (Inpainting LaMa)"}</span>
                       {isLassoActive && (
                         <span className="bg-red-100 text-red-700 px-2 py-0.5 rounded text-[10px] font-bold animate-pulse">
                           🖊️ Modalità Lazo Attiva: Traccia l'area da pulire
@@ -1271,7 +1459,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                 {currentStep === 1 && (
                   <div className="relative inline-block select-none">
                     <img
-                      src={apiUrl(`/api/workflow/image/${sessionId}/annotated`)}
+                      src={annotatedImageUrl || apiUrl(`/api/workflow/image/${sessionId}/annotated`)}
                       alt="Balloon Rilevati"
                       className="block max-h-[650px] w-auto select-none"
                     />
@@ -1281,7 +1469,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                 {currentStep === 2 && (
                   <div className="relative inline-block select-none">
                     <img
-                      src={apiUrl(`/api/workflow/image/${sessionId}/${showCleanCompare ? "annotated" : "clean"}?t=${cleanImageKey}`)}
+                      src={showCleanCompare ? (annotatedImageUrl || apiUrl(`/api/workflow/image/${sessionId}/annotated`)) : (cleanImageUrl || apiUrl(`/api/workflow/image/${sessionId}/clean?t=${cleanImageKey}`))}
                       alt="Pagina Pulita"
                       className="block max-h-[650px] w-auto select-none"
                     />
@@ -1316,7 +1504,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                 {currentStep === 3 && (
                   <div className="relative inline-block select-none">
                     <img
-                      src={apiUrl(`/api/workflow/image/${sessionId}/clean?t=${cleanImageKey}`)}
+                      src={cleanImageUrl || apiUrl(`/api/workflow/image/${sessionId}/clean?t=${cleanImageKey}`)}
                       alt="Pagina Pulita per Lettering"
                       className="block max-h-[650px] w-auto select-none"
                     />
@@ -1633,7 +1821,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                             ) : (
                               <Icon icon="carbon:clean" className="w-3.5 h-3.5" />
                             )}
-                            🎨 Ricostruisci Disegno (LaMa IA)
+                            {isCloudStandaloneMode() ? "✨ Ricostruisci Disegno (Gemini AI)" : "🎨 Ricostruisci Disegno (LaMa IA)"}
                           </button>
 
                           <button
