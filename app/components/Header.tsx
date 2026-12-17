@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useCallback } from "react";
 import { Icon } from "@iconify/react";
+import { FistLogoIcon } from "@/components/FistLogoIcon";
 import { useAuth } from "@/context/AuthContext";
 import {
   checkBackendHealth,
@@ -42,15 +43,12 @@ export const Header: React.FC = () => {
         <div className="flex h-16 justify-between items-center gap-3">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-indigo-600 to-blue-500 flex items-center justify-center text-white shadow-md shrink-0">
-              <Icon icon="carbon:document-sentiment" className="w-6 h-6" />
+              <FistLogoIcon className="w-6 h-6" />
             </div>
             <div>
               <div className="flex items-center gap-2">
                 <span className="text-xl font-black bg-gradient-to-r from-indigo-600 to-blue-600 bg-clip-text text-transparent">
-                  FastScanAI
-                </span>
-                <span className="hidden md:inline-block text-xs font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
-                  Studio Cloud
+                  One Studio Editor
                 </span>
               </div>
             </div>

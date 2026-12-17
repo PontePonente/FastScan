@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { Icon } from "@iconify/react";
+import { FistLogoIcon } from "@/components/FistLogoIcon";
 import { useAuth } from "@/context/AuthContext";
 
 export const LoginGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -29,7 +30,7 @@ export const LoginGate: React.FC<{ children: React.ReactNode }> = ({ children })
       <div className="min-h-screen bg-gradient-to-br from-slate-50 via-indigo-50/40 to-blue-50 flex items-center justify-center p-4">
         <div className="bg-white rounded-2xl shadow-lg border border-indigo-100 p-8 flex flex-col items-center gap-3 max-w-sm w-full">
           <Icon icon="carbon:progress-bar-round" className="w-8 h-8 text-indigo-600 animate-spin" />
-          <p className="text-sm font-semibold text-gray-700">Caricamento FastScanAI...</p>
+          <p className="text-sm font-semibold text-gray-700">Caricamento One Studio Editor...</p>
         </div>
       </div>
     );
@@ -56,11 +57,11 @@ export const LoginGate: React.FC<{ children: React.ReactNode }> = ({ children })
           {/* Logo */}
           <div className="flex flex-col items-center text-center gap-2.5">
             <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-500 flex items-center justify-center text-white shadow-lg">
-              <Icon icon="carbon:document-sentiment" className="w-8 h-8" />
+              <FistLogoIcon className="w-8 h-8" />
             </div>
             <div>
               <h1 className="text-2xl font-black bg-gradient-to-r from-indigo-600 to-blue-600 bg-clip-text text-transparent">
-                FastScanAI Studio
+                One Studio Editor
               </h1>
             </div>
           </div>

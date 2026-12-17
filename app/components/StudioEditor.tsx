@@ -1214,7 +1214,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
       const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = blobUrl;
-      a.download = `fastscanai_${file?.name || "pagina"}_tradotta.jpg`;
+      a.download = `onestudio_${file?.name || "pagina"}_tradotta.jpg`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -1222,7 +1222,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
     } catch {
       const a = document.createElement("a");
       a.href = apiUrl(finalImageUrl);
-      a.download = `fastscanai_${file?.name || "pagina"}_tradotta.jpg`;
+      a.download = `onestudio_${file?.name || "pagina"}_tradotta.jpg`;
       document.body.appendChild(a);
       a.click();
       a.remove();

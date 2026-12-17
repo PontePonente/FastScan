@@ -3,8 +3,8 @@ import { App } from "../App";
 
 export function meta({}: Route.MetaArgs) {
   return [
-    { title: "Manga/Webtoon Translator" },
-    { name: "description", content: "Manga/Webtoon Translator" },
+    { title: "One Studio Editor" },
+    { name: "description", content: "One Studio Editor" },
   ];
 }
 
