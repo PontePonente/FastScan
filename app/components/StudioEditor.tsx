@@ -5,11 +5,10 @@ import { apiFetch, apiUrl, isCloudStandaloneMode, subscribeApiConfig } from "@/u
 import {
   applyWhitePolygonToImage,
   autoCleanWhiteBalloons,
-  compositeRedrawIntoClean,
   descrambleBlobIfNeeded,
   drawAnnotatedImage,
-  extractLassoCropForGemini,
   formatTextToOvalClient,
+  inpaintMangaAreaClient,
   loadImageElement,
   prepareImageForGeminiVision,
   renderBalloonsOnCleanCanvas,
@@ -143,6 +142,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
   const [showCleanCompare, setShowCleanCompare] = useState(false);
   const [annotatedImageUrl, setAnnotatedImageUrl] = useState<string | null>(null);
   const [cleanImageUrl, setCleanImageUrl] = useState<string | null>(null);
+  const [cleanHistory, setCleanHistory] = useState<string[]>([]);
   const [finalImageUrl, setFinalImageUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [displayScale, setDisplayScale] = useState<number>(0.5);
@@ -507,6 +507,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
     setSessionId(newSessionId);
     setAnnotatedImageUrl(annotatedUrl);
     setCleanImageUrl(cleanUrl);
+    setCleanHistory([]);
     setBalloons(rawBalloons);
     setImageSize({ w: prepared.originalWidth, h: prepared.originalHeight });
     setCurrentStep(1);
@@ -667,34 +668,16 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
         if (!cleanImageUrl) {
           throw new Error("Immagine pulita non caricata in memoria.");
         }
+        // Salva snapshot precedente per permettere Annulla (Undo)
+        setCleanHistory((prev) => [...prev.slice(-9), cleanImageUrl]);
+
         if (mode === "white") {
           const updated = await applyWhitePolygonToImage(cleanImageUrl, lassoPoints);
           setCleanImageUrl(updated);
         } else {
-          const { cropBase64, maskedCropBase64, cropRect } = await extractLassoCropForGemini(
-            cleanImageUrl,
-            lassoPoints
-          );
-          const res = await apiFetch("/api/redraw", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              cropBase64,
-              maskedCropBase64,
-              mimeType: "image/png",
-            }),
-          });
-          const data = await parseJsonResponse(res, "Errore durante il Redraw Gemini AI");
-          if (!data.success || !data.imageDataUrl) {
-            throw new Error(data.error || "Gemini Image non ha restituito un'immagine ricostruita.");
-          }
-          const composited = await compositeRedrawIntoClean(
-            cleanImageUrl,
-            lassoPoints,
-            data.imageDataUrl,
-            cropRect
-          );
-          setCleanImageUrl(composited);
+          // Ricostruzione 100% gratuita direttamente nel browser (Criminisi Exemplar-Based Inpainting)
+          const reconstructed = await inpaintMangaAreaClient(cleanImageUrl, lassoPoints);
+          setCleanImageUrl(reconstructed);
         }
         setCleanImageKey(Date.now());
         setLassoPoints([]);
@@ -1760,6 +1743,23 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                         {isLassoActive ? "Disattiva Lazo" : "Attiva Lazo sulla Pagina"}
                       </button>
 
+                      {isCloudStandaloneMode() && cleanHistory.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const prevImg = cleanHistory[cleanHistory.length - 1];
+                            setCleanHistory((h) => h.slice(0, -1));
+                            setCleanImageUrl(prevImg);
+                            setCleanImageKey(Date.now());
+                          }}
+                          className="px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 bg-white hover:bg-gray-50 border border-gray-300 text-gray-700 shadow-sm transition-all"
+                          title="Ripristina lo stato precedente all'ultimo ritocco"
+                        >
+                          <Icon icon="carbon:undo" className="w-3.5 h-3.5" />
+                          Annulla ultimo ritocco
+                        </button>
+                      )}
+
                       {lassoPoints.length >= 3 && (
                         <div className="flex flex-wrap items-center gap-2 pt-1">
                           <button
@@ -1782,14 +1782,14 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                             onClick={() => handleExecuteLassoInpaint("inpaint")}
                             disabled={isInpaintingArea}
                             className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all"
-                            title="Usa la rete neurale LaMa per ricostruire disegni, retini e sfondi complessi"
+                            title="Ricostruisce disegni, retini e sfondi complessi gratuitamente"
                           >
                             {isInpaintingArea ? (
                               <Icon icon="carbon:progress-bar-round" className="w-3.5 h-3.5 animate-spin" />
                             ) : (
                               <Icon icon="carbon:clean" className="w-3.5 h-3.5" />
                             )}
-                            {isCloudStandaloneMode() ? "✨ Ricostruisci Disegno (Gemini AI)" : "🎨 Ricostruisci Disegno (LaMa IA)"}
+                            {isCloudStandaloneMode() ? "🎨 Ricostruisci Disegno & Retini" : "🎨 Ricostruisci Disegno (LaMa IA)"}
                           </button>
 
                           <button

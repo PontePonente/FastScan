@@ -321,6 +321,333 @@ export async function applyWhitePolygonToImage(cleanDataUrl: string, points: Poi
 }
 
 /**
+ * Lazo Modalita' 2 (100% GRATUITA nel browser):
+ * Criminisi Exemplar-Based Manga Inpainting su HTML5 Canvas.
+ * Ricostruisce retini (halftone), linee di china e sfondi complessi copiando patch reali
+ * dalle aree pulite adiacenti con priorita' isophote (prolungamento linee/bordi).
+ */
+export async function inpaintMangaAreaClient(
+  cleanDataUrl: string,
+  points: Point2D[]
+): Promise<string> {
+  if (points.length < 3) return cleanDataUrl;
+
+  const baseImg = await loadImageElement(cleanDataUrl);
+  const imgW = baseImg.naturalWidth || baseImg.width;
+  const imgH = baseImg.naturalHeight || baseImg.height;
+
+  // 1. Calcola bounding box del poligono + margine generoso di contesto
+  let minX = imgW;
+  let minY = imgH;
+  let maxX = 0;
+  let maxY = 0;
+  for (const p of points) {
+    minX = Math.min(minX, p.x);
+    minY = Math.min(minY, p.y);
+    maxX = Math.max(maxX, p.x);
+    maxY = Math.max(maxY, p.y);
+  }
+
+  const selW = Math.max(16, maxX - minX);
+  const selH = Math.max(16, maxY - minY);
+  const pad = Math.max(72, Math.min(140, Math.round(Math.max(selW, selH) * 0.75)));
+
+  const cx = Math.max(0, Math.floor(minX - pad));
+  const cy = Math.max(0, Math.floor(minY - pad));
+  const cw = Math.min(imgW - cx, Math.ceil(selW + pad * 2));
+  const ch = Math.min(imgH - cy, Math.ceil(selH + pad * 2));
+
+  // Scala temporaneamente solo se il ritaglio supera 340px (per velocita' ~0.3s)
+  const MAX_WORK_DIM = 340;
+  const scale = Math.min(1, MAX_WORK_DIM / Math.max(cw, ch));
+  const w = Math.max(24, Math.round(cw * scale));
+  const h = Math.max(24, Math.round(ch * scale));
+
+  const workCanvas = document.createElement("canvas");
+  workCanvas.width = w;
+  workCanvas.height = h;
+  const wCtx = workCanvas.getContext("2d")!;
+  wCtx.drawImage(baseImg, cx, cy, cw, ch, 0, 0, w, h);
+  const imgData = wCtx.getImageData(0, 0, w, h);
+  const data = imgData.data;
+
+  // 2. Rasterizza maschera binaria del poligono del lazo
+  const maskCanvas = document.createElement("canvas");
+  maskCanvas.width = w;
+  maskCanvas.height = h;
+  const mCtx = maskCanvas.getContext("2d")!;
+  mCtx.fillStyle = "#000000";
+  mCtx.fillRect(0, 0, w, h);
+  mCtx.beginPath();
+  mCtx.moveTo((points[0].x - cx) * scale, (points[0].y - cy) * scale);
+  for (let i = 1; i < points.length; i++) {
+    mCtx.lineTo((points[i].x - cx) * scale, (points[i].y - cy) * scale);
+  }
+  mCtx.closePath();
+  mCtx.fillStyle = "#ffffff";
+  mCtx.fill();
+  mCtx.strokeStyle = "#ffffff";
+  mCtx.lineWidth = 2; // leggera dilatazione 1px per rimuovere bordi anti-alias del testo
+  mCtx.stroke();
+
+  const maskPixels = mCtx.getImageData(0, 0, w, h).data;
+  const total = w * h;
+  const origMask = new Uint8Array(total);
+  const mask = new Uint8Array(total);
+  const confidence = new Float32Array(total);
+
+  let remaining = 0;
+  for (let i = 0; i < total; i++) {
+    if (maskPixels[i * 4] > 127) {
+      origMask[i] = 1;
+      mask[i] = 1;
+      confidence[i] = 0;
+      remaining++;
+    } else {
+      confidence[i] = 1;
+    }
+  }
+
+  if (remaining === 0 || remaining >= total - 36) {
+    return cleanDataUrl;
+  }
+
+  // 3. Patch radius 3..5 (7x7 .. 11x11: ideale per retini manga + linee di china)
+  const R = Math.max(3, Math.min(5, Math.round(Math.min(selW, selH) * scale * 0.08)));
+
+  // Precalcola centri patch sorgenti 100% fuori dalla maschera originale
+  const sourceValid = new Uint8Array(total);
+  for (let y = R; y < h - R; y++) {
+    for (let x = R; x < w - R; x++) {
+      let clean = 1;
+      for (let dy = -R; dy <= R && clean; dy++) {
+        const row = (y + dy) * w;
+        for (let dx = -R; dx <= R; dx++) {
+          if (origMask[row + x + dx]) {
+            clean = 0;
+            break;
+          }
+        }
+      }
+      sourceValid[y * w + x] = clean;
+    }
+  }
+
+  const lumAt = (x: number, y: number): number => {
+    const p = (y * w + x) * 4;
+    return 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+  };
+
+  // 4. Loop principale Criminisi Exemplar-Based Inpainting
+  const maxIterations = Math.ceil(remaining / Math.max(1, R)) + 400;
+  const searchRadius = Math.max(48, Math.min(96, Math.round(Math.max(w, h) * 0.45)));
+
+  for (let iter = 0; iter < maxIterations && remaining > 0; iter++) {
+    // 4a. Trova il pixel sul fronte con priorita' massima P(p) = C(p) * D(p)
+    let bestPx = -1;
+    let bestPy = -1;
+    let bestPriority = -1;
+    let bestConf = 0;
+
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const idx = row + x;
+        if (!mask[idx]) continue;
+        // Deve essere adiacente (4-connesso) ad almeno un pixel noto
+        if (mask[idx - 1] && mask[idx + 1] && mask[idx - w] && mask[idx + w]) continue;
+
+        // Normale al bordo della maschera
+        const nx = (mask[idx + 1] ? 1 : 0) - (mask[idx - 1] ? 1 : 0);
+        const ny = (mask[idx + w] ? 1 : 0) - (mask[idx - w] ? 1 : 0);
+        const nLen = Math.hypot(nx, ny) || 1;
+        const unx = nx / nLen;
+        const uny = ny / nLen;
+
+        // Confidenza media C(p) e gradiente massimo nella patch
+        let cSum = 0;
+        let cCount = 0;
+        let maxGradSq = -1;
+        let maxGx = 0;
+        let maxGy = 0;
+
+        const y0 = Math.max(1, y - R);
+        const y1 = Math.min(h - 2, y + R);
+        const x0 = Math.max(1, x - R);
+        const x1 = Math.min(w - 2, x + R);
+
+        for (let py = y0; py <= y1; py++) {
+          const pRow = py * w;
+          for (let px = x0; px <= x1; px++) {
+            const pIdx = pRow + px;
+            cCount++;
+            if (!mask[pIdx]) {
+              cSum += confidence[pIdx];
+              if (!mask[pIdx - 1] && !mask[pIdx + 1] && !mask[pIdx - w] && !mask[pIdx + w]) {
+                const gx = (lumAt(px + 1, py) - lumAt(px - 1, py)) * 0.5;
+                const gy = (lumAt(px, py + 1) - lumAt(px, py - 1)) * 0.5;
+                const gSq = gx * gx + gy * gy;
+                if (gSq > maxGradSq) {
+                  maxGradSq = gSq;
+                  maxGx = gx;
+                  maxGy = gy;
+                }
+              }
+            }
+          }
+        }
+
+        const cTerm = cCount > 0 ? cSum / cCount : 0;
+        // Isophote I⊥ = (-gy, gx)
+        const dTerm = Math.abs(-maxGy * unx + maxGx * uny) / 255 + 0.08;
+        const priority = cTerm * dTerm;
+
+        if (priority > bestPriority) {
+          bestPriority = priority;
+          bestPx = x;
+          bestPy = y;
+          bestConf = cTerm;
+        }
+      }
+    }
+
+    if (bestPx < 0) break;
+
+    // 4b. Raccoglie gli offset noti nella patch target per velocizzare il matching SSD
+    const knownOffsets: number[] = [];
+    for (let dy = -R; dy <= R; dy++) {
+      const ty = bestPy + dy;
+      if (ty < 0 || ty >= h) continue;
+      for (let dx = -R; dx <= R; dx++) {
+        const tx = bestPx + dx;
+        if (tx < 0 || tx >= w) continue;
+        if (!mask[ty * w + tx]) {
+          knownOffsets.push(dx, dy);
+        }
+      }
+    }
+
+    const evalSource = (sx: number, sy: number, currentBest: number): number => {
+      const distSq = (sx - bestPx) * (sx - bestPx) + (sy - bestPy) * (sy - bestPy);
+      // Leggera preferenza per texture/retini vicini
+      let err = distSq * 0.35;
+      if (err >= currentBest) return currentBest + 1;
+
+      for (let k = 0; k < knownOffsets.length; k += 2) {
+        const dx = knownOffsets[k];
+        const dy = knownOffsets[k + 1];
+        const tPos = ((bestPy + dy) * w + (bestPx + dx)) * 4;
+        const sPos = ((sy + dy) * w + (sx + dx)) * 4;
+        const dr = data[tPos] - data[sPos];
+        const dg = data[tPos + 1] - data[sPos + 1];
+        const db = data[tPos + 2] - data[sPos + 2];
+        err += dr * dr + dg * dg + db * db;
+        if (err >= currentBest) return currentBest + 1;
+      }
+      return err;
+    };
+
+    // Ricerca coarse (passo 2) nella finestra locale attorno a (bestPx, bestPy)
+    const syMin = Math.max(R, bestPy - searchRadius);
+    const syMax = Math.min(h - 1 - R, bestPy + searchRadius);
+    const sxMin = Math.max(R, bestPx - searchRadius);
+    const sxMax = Math.min(w - 1 - R, bestPx + searchRadius);
+
+    let bestSx = -1;
+    let bestSy = -1;
+    let bestErr = Number.POSITIVE_INFINITY;
+
+    for (let sy = syMin; sy <= syMax; sy += 2) {
+      const sRow = sy * w;
+      for (let sx = sxMin; sx <= sxMax; sx += 2) {
+        if (!sourceValid[sRow + sx]) continue;
+        const e = evalSource(sx, sy, bestErr);
+        if (e < bestErr) {
+          bestErr = e;
+          bestSx = sx;
+          bestSy = sy;
+        }
+      }
+    }
+
+    // Fallback globale se la finestra locale non aveva sorgenti valide
+    if (bestSx < 0) {
+      for (let sy = R; sy < h - R; sy += 3) {
+        const sRow = sy * w;
+        for (let sx = R; sx < w - R; sx += 3) {
+          if (!sourceValid[sRow + sx]) continue;
+          const e = evalSource(sx, sy, bestErr);
+          if (e < bestErr) {
+            bestErr = e;
+            bestSx = sx;
+            bestSy = sy;
+          }
+        }
+      }
+    }
+
+    // Raffinamento fine +-1px attorno al miglior candidato
+    if (bestSx >= 0) {
+      const rx0 = Math.max(R, bestSx - 1);
+      const rx1 = Math.min(w - 1 - R, bestSx + 1);
+      const ry0 = Math.max(R, bestSy - 1);
+      const ry1 = Math.min(h - 1 - R, bestSy + 1);
+      for (let sy = ry0; sy <= ry1; sy++) {
+        for (let sx = rx0; sx <= rx1; sx++) {
+          if (!sourceValid[sy * w + sx]) continue;
+          const e = evalSource(sx, sy, bestErr);
+          if (e < bestErr) {
+            bestErr = e;
+            bestSx = sx;
+            bestSy = sy;
+          }
+        }
+      }
+    }
+
+    if (bestSx < 0) break;
+
+    // 4c. Copia i pixel mancanti dalla patch sorgente migliore
+    let filledAny = false;
+    for (let dy = -R; dy <= R; dy++) {
+      const ty = bestPy + dy;
+      const sy = bestSy + dy;
+      if (ty < 0 || ty >= h || sy < 0 || sy >= h) continue;
+      for (let dx = -R; dx <= R; dx++) {
+        const tx = bestPx + dx;
+        const sx = bestSx + dx;
+        if (tx < 0 || tx >= w || sx < 0 || sx >= w) continue;
+        const tIdx = ty * w + tx;
+        if (mask[tIdx]) {
+          const tPos = tIdx * 4;
+          const sPos = (sy * w + sx) * 4;
+          data[tPos] = data[sPos];
+          data[tPos + 1] = data[sPos + 1];
+          data[tPos + 2] = data[sPos + 2];
+          data[tPos + 3] = 255;
+          mask[tIdx] = 0;
+          confidence[tIdx] = bestConf;
+          remaining--;
+          filledAny = true;
+        }
+      }
+    }
+
+    if (!filledAny) break;
+  }
+
+  wCtx.putImageData(imgData, 0, 0);
+
+  // 5. Ricomposizione HD sull'immagine originale SOLO dentro il poligono del lazo
+  return compositeRedrawIntoClean(
+    cleanDataUrl,
+    points,
+    workCanvas.toDataURL("image/png"),
+    { x: cx, y: cy, w: cw, h: ch }
+  );
+}
+
+/**
  * Estrae il ritaglio attorno al Lazo con contesto + versione mascherata in magenta per Gemini Image Redraw.
  */
 export async function extractLassoCropForGemini(
