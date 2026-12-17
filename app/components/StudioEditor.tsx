@@ -2150,7 +2150,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
               onKeyDown={(e) => {
                 if (e.key === "Enter") handleFetchChapterPages();
               }}
-              className="flex-1 px-3 py-2 text-xs border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-gray-50/50"
+              className="flex-1 px-3 py-2 text-xs text-gray-900 placeholder:text-gray-400 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-white"
             />
             <button
               type="button"
