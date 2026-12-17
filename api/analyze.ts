@@ -178,7 +178,7 @@ Rispondi ESCLUSIVAMENTE con JSON valido nel formato:
           w: bw,
           h: bh,
           original_text: String(b.original_text || "").trim(),
-          translation: String(b.translation || "").trim(),
+          translation: String(b.translation || "").trim().toLowerCase(),
           font_size: estFontSize,
           alignment: "center" as const,
           font_style: fontStyle,

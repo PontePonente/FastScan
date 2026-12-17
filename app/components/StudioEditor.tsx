@@ -483,8 +483,9 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
     }
 
     const rawBalloons: BalloonData[] = (data.balloons || []).map((b: any) => {
+      const lowerTranslation = String(b.translation || "").trim().toLowerCase();
       const formatted = formatTextToOvalClient(
-        b.translation || "",
+        lowerTranslation,
         b.w,
         b.h,
         b.font_size || 18,
@@ -493,7 +494,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
       );
       return {
         ...b,
-        translation: formatted.text || b.translation || "",
+        translation: (formatted.text || lowerTranslation).toLowerCase(),
         font_size: Math.max(8, formatted.font_size || b.font_size || 16),
         font_family: baseFont,
       };
@@ -554,7 +555,11 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
       setAnnotatedImageUrl(null);
       setCleanImageUrl(null);
       setSessionId(data.session_id);
-      setBalloons(data.balloons || []);
+      const normalizedLocalBalloons = (data.balloons || []).map((b: any) => ({
+        ...b,
+        translation: String(b.translation || "").toLowerCase(),
+      }));
+      setBalloons(normalizedLocalBalloons);
       setImageSize({ w: data.image_width, h: data.image_height });
       setCurrentStep(1);
       setFinalImageUrl(null);
@@ -599,7 +604,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
         setBalloons((prev) =>
           prev.map((b) => {
             const m = data.matches.find((item: any) => item.id === b.id);
-            return m && m.translation ? { ...b, translation: m.translation } : b;
+            return m && m.translation ? { ...b, translation: String(m.translation).toLowerCase() } : b;
           })
         );
         setScriptApplied(true);
@@ -1247,30 +1252,13 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
   // ═══════════════════════════════════════════════════════════════════════
   return (
     <div className="bg-white rounded-2xl border border-indigo-200 shadow-xl overflow-hidden transition-all duration-300">
-      {/* Header */}
-      <div className="px-6 py-4 bg-gradient-to-r from-indigo-700 via-indigo-600 to-indigo-800 text-white flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-white/10 backdrop-blur-md flex items-center justify-center border border-white/20">
-            <Icon icon="carbon:draw" className="w-6 h-6 text-indigo-100" />
-          </div>
-          <div>
-            <h2 className="text-lg font-bold flex items-center gap-2">
-              Studio Editoriale FastScanAI
-              <span className="text-[11px] font-semibold bg-emerald-500/80 text-white px-2 py-0.5 rounded-full uppercase tracking-wider">
-                Controllo Totale
-              </span>
-            </h2>
-            <p className="text-xs text-indigo-100/80">
-              Workflow a 4 passaggi: Rileva ➔ Inpainting ➔ Lettering Interattivo ➔ Stampa
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2">
+      {/* Header semplificato: solo Nuova Pagina quando una sessione è attiva */}
+      {(sessionId || onClose) && (
+        <div className="px-5 py-2.5 bg-gray-50 border-b border-gray-200 flex items-center justify-end gap-2">
           {sessionId && (
             <button
               onClick={handleNewPage}
-              className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors text-xs font-semibold flex items-center gap-1 px-2.5"
+              className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition-colors text-xs font-semibold flex items-center gap-1.5 shadow-sm"
               title="Inizia una nuova pagina (salva prima il lavoro corrente)"
             >
               <Icon icon="carbon:add-alt" className="w-4 h-4" />
@@ -1280,14 +1268,14 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
           {onClose && (
             <button
               onClick={onClose}
-              className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors"
+              className="p-1.5 rounded-lg bg-gray-200 hover:bg-gray-300 text-gray-700 transition-colors"
               title="Chiudi Studio"
             >
               <Icon icon="carbon:close" className="w-5 h-5" />
             </button>
           )}
         </div>
-      </div>
+      )}
 
       {/* Banner ripristino sessione */}
       {sessionRestored && (
@@ -1424,26 +1412,9 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                   {currentStep === 4 && "Fase 4: Pagina Finale Pronta"}
                 </span>
 
-                {/* Controlli specifici per Fase 2: Lazo e Confronto */}
+                {/* Controlli specifici per Fase 2: Confronto */}
                 {currentStep === 2 && (
                   <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsLassoActive(!isLassoActive);
-                        setLassoPoints([]);
-                      }}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 shadow-sm transition-all ${
-                        isLassoActive
-                          ? "bg-red-600 text-white ring-2 ring-red-300"
-                          : "bg-white hover:bg-gray-50 border border-gray-300 text-gray-700"
-                      }`}
-                      title="Traccia con il mouse un cerchio o forma attorno a testo residuo per forzare la pulizia"
-                    >
-                      <Icon icon="carbon:lasso-polygon" className="w-3.5 h-3.5" />
-                      {isLassoActive ? "Esci dal Lazo" : "🖊️ Strumento Lazo"}
-                    </button>
-
                     <button
                       onClick={() => setShowCleanCompare(!showCleanCompare)}
                       className="px-2.5 py-1 bg-white hover:bg-gray-50 border border-gray-300 rounded-lg text-gray-700 font-medium flex items-center gap-1 shadow-sm transition-colors text-xs"
@@ -1755,9 +1726,6 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                       <Icon icon="carbon:paint-brush" className="w-5 h-5" />
                     </div>
                     <h4 className="text-base font-bold text-gray-800">2. Pulizia Balloon & Ricostruzione Disegni</h4>
-                    <p className="text-xs text-gray-600 leading-relaxed">
-                      L'algoritmo di Inpainting su scheda grafica NVIDIA ha ripulito i testi originali e ricostruito i disegni e retini sottostanti.
-                    </p>
                   </div>
 
                   <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-xs flex items-center gap-2">
