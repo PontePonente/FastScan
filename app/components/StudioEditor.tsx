@@ -26,7 +26,7 @@ import {
 const LS_SESSION = "fastscanai_session_v2";
 const LS_CHAPTER = "fastscanai_chapter_v2";
 const LS_WEEKLY_AI_CLEAN = "ose_weekly_ai_clean_v1";
-const WEEKLY_AI_CLEAN_LIMIT = 5;
+const WEEKLY_AI_CLEAN_LIMIT = 15;
 
 function getClientIsoWeekKey(now = new Date()): string {
   const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
@@ -752,9 +752,11 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
               cropBase64,
               maskedCropBase64,
               mimeType: "image/png",
+              cropWidth: cropRect.w,
+              cropHeight: cropRect.h,
             }),
           });
-          const data = await parseJsonResponse(res, "Errore durante il Redraw Gemini AI");
+          const data = await parseJsonResponse(res, "Errore durante la ricostruzione del disegno");
           if (data?.quota && typeof data.quota.used === "number") {
             const nextUsed = Math.max(currentUsed, data.quota.used);
             saveLocalWeeklyAiCleans(data.quota.weekKey || localQuota.weekKey, nextUsed);
@@ -1831,7 +1833,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                               ? "bg-red-100 text-red-700 border-red-200"
                               : "bg-indigo-50 text-indigo-700 border-indigo-200"
                           }`}
-                          title="Limite massimo di 5 ricostruzioni a settimana (si azzera ogni lunedì)"
+                          title="Limite massimo di 15 ricostruzioni a settimana (si azzera ogni lunedì)"
                         >
                           Clean: {Math.max(0, WEEKLY_AI_CLEAN_LIMIT - weeklyAiCleanUsed)}/{WEEKLY_AI_CLEAN_LIMIT} rimasti
                         </span>
@@ -1902,8 +1904,8 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                             className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all"
                             title={
                               isCloudStandaloneMode() && weeklyAiCleanUsed >= WEEKLY_AI_CLEAN_LIMIT
-                                ? "Limite settimanale raggiunto (5/5): si azzera lunedì"
-                                : "Ricostruisce disegni, retini e sfondi complessi con Gemini Flash Image (max 5/settimana)"
+                                ? "Limite settimanale raggiunto (15/15): si azzera lunedì"
+                                : "Ricostruisce disegni, retini e sfondi complessi (max 15/settimana)"
                             }
                           >
                             {isInpaintingArea ? (
@@ -1913,7 +1915,7 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                             )}
                             {isCloudStandaloneMode()
                               ? weeklyAiCleanUsed >= WEEKLY_AI_CLEAN_LIMIT
-                                ? "Limite raggiunto (0/5)"
+                                ? "Limite raggiunto (0/15)"
                                 : `✨ Ricostruisci Disegno (${Math.max(0, WEEKLY_AI_CLEAN_LIMIT - weeklyAiCleanUsed)}/${WEEKLY_AI_CLEAN_LIMIT})`
                               : "🎨 Ricostruisci Disegno"}
                           </button>

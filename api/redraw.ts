@@ -1,14 +1,12 @@
 import crypto from "node:crypto";
 
-const IMAGE_EDIT_MODEL_CHAIN = [
-  "gemini-3.1-flash-lite-image",
-  "gemini-2.5-flash-image",
-  "gemini-3.1-flash-image-preview",
-  "gemini-3.1-flash-image",
-  "gemini-3-pro-image-preview",
+const CLOUDFLARE_FLUX_MODEL_CHAIN = [
+  "@cf/black-forest-labs/flux-2-klein-9b",
+  "@cf/black-forest-labs/flux-2-dev",
+  "@cf/black-forest-labs/flux-2-klein-4b",
 ];
 
-const MAX_WEEKLY_AI_CLEANS = 5;
+const MAX_WEEKLY_AI_CLEANS = 15;
 const QUOTA_COOKIE_NAME = "ose_ai_clean_quota";
 
 // Calcola la chiave settimana ISO (es. "2026-W51", si azzera ogni lunedì UTC)
@@ -19,6 +17,14 @@ function getCurrentIsoWeekKey(now = new Date()): string {
   const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
   const weekNo = Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
   return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, "0")}`;
+}
+
+function getQuotaSecret(): string {
+  return (
+    process.env.CLOUDFLARE_API_TOKEN ||
+    process.env.GEMINI_API_KEY ||
+    "ose-quota-secret"
+  ).trim();
 }
 
 function signQuotaPayload(payload: string, secret: string): string {
@@ -51,31 +57,61 @@ function buildQuotaCookieHeader(weekKey: string, used: number, secret: string): 
   return `${QUOTA_COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=691200`;
 }
 
+// Dimensioni ottimali per FLUX.2: multipli di 16 tra 256 e 1024 preservando l'aspect ratio
+function computeFluxDimensions(rawW?: number, rawH?: number): { width: number; height: number } {
+  let w = Math.max(128, Number(rawW || 512));
+  let h = Math.max(128, Number(rawH || 512));
+  const maxSide = 768;
+  const minSide = 256;
+
+  if (Math.max(w, h) > maxSide) {
+    const ratio = maxSide / Math.max(w, h);
+    w *= ratio;
+    h *= ratio;
+  } else if (Math.min(w, h) < minSide) {
+    const ratio = minSide / Math.min(w, h);
+    w *= ratio;
+    h *= ratio;
+  }
+
+  const snap16 = (v: number) => Math.max(256, Math.min(1024, Math.round(v / 16) * 16));
+  return { width: snap16(w), height: snap16(h) };
+}
+
 export async function GET(request: Request) {
-  const apiKey = (process.env.GEMINI_API_KEY || "ose-quota-secret").trim();
+  const secret = getQuotaSecret();
   const weekKey = getCurrentIsoWeekKey();
-  const used = readQuotaFromCookie(request, weekKey, apiKey);
+  const used = readQuotaFromCookie(request, weekKey, secret);
   return Response.json({
     success: true,
     weekKey,
     limit: MAX_WEEKLY_AI_CLEANS,
     used,
     remaining: Math.max(0, MAX_WEEKLY_AI_CLEANS - used),
+    provider: Boolean(process.env.CLOUDFLARE_ACCOUNT_ID?.trim() && process.env.CLOUDFLARE_API_TOKEN?.trim())
+      ? "cloudflare-flux2"
+      : "unconfigured",
   });
 }
 
 export async function POST(request: Request) {
   try {
-    const apiKey = (process.env.GEMINI_API_KEY || "").trim();
-    if (!apiKey) {
+    const cfAccountId = (process.env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+    const cfToken = (process.env.CLOUDFLARE_API_TOKEN || "").trim();
+    const secret = getQuotaSecret();
+
+    if (!cfAccountId || !cfToken) {
       return Response.json(
-        { success: false, error: "GEMINI_API_KEY non configurata su Vercel." },
+        {
+          success: false,
+          error: "CLOUDFLARE_ACCOUNT_ID o CLOUDFLARE_API_TOKEN non configurati su Vercel.",
+        },
         { status: 500 }
       );
     }
 
     const weekKey = getCurrentIsoWeekKey();
-    const usedSoFar = readQuotaFromCookie(request, weekKey, apiKey);
+    const usedSoFar = readQuotaFromCookie(request, weekKey, secret);
 
     if (usedSoFar >= MAX_WEEKLY_AI_CLEANS) {
       return Response.json(
@@ -86,7 +122,7 @@ export async function POST(request: Request) {
           limit: MAX_WEEKLY_AI_CLEANS,
           used: usedSoFar,
           remaining: 0,
-          error: `Limite settimanale raggiunto (${usedSoFar}/${MAX_WEEKLY_AI_CLEANS} clean IA usati questa settimana). Il contatore si azzera lunedì.`,
+          error: `Limite settimanale raggiunto (${usedSoFar}/${MAX_WEEKLY_AI_CLEANS} ricostruzioni usate questa settimana). Il contatore si azzera lunedì.`,
         },
         { status: 200 }
       );
@@ -96,7 +132,8 @@ export async function POST(request: Request) {
       cropBase64?: string;
       maskedCropBase64?: string;
       mimeType?: string;
-      preferredModel?: string;
+      cropWidth?: number;
+      cropHeight?: number;
     };
 
     const cropBase64 = (body.cropBase64 || "").replace(/^data:[^;]+;base64,/, "").trim();
@@ -106,53 +143,40 @@ export async function POST(request: Request) {
     }
 
     const mimeType = body.mimeType || "image/png";
-    const envImageModel = (process.env.GEMINI_IMAGE_MODEL || "").trim();
-    const modelsToTry = Array.from(
-      new Set([body.preferredModel, envImageModel, ...IMAGE_EDIT_MODEL_CHAIN].filter(Boolean) as string[])
-    );
+    const cropBytes = Buffer.from(cropBase64, "base64");
+    const maskedBytes = maskedBase64 ? Buffer.from(maskedBase64, "base64") : null;
+    const { width, height } = computeFluxDimensions(body.cropWidth, body.cropHeight);
 
-    const instruction = maskedBase64
-      ? `You are a professional manga redrawer and cleaner.
-Image 1 is the original manga crop. Image 2 shows the exact region to clean highlighted in semi-transparent bright magenta/red.
-Task: Completely remove all text, letters, Japanese kanji/kana, or sound effects inside the highlighted magenta/red region, and seamlessly reconstruct the underlying manga artwork, black ink lines, screentones, halftones, hatching, or clean white speech bubble background.
-CRITICAL RULES:
-- Keep everything outside the highlighted region 100% identical in style, contrast, and alignment.
-- Output ONLY the cleaned image at the exact same framing and aspect ratio as Image 1, with NO magenta highlight remaining and NO new text added.`
-      : `You are a professional manga redrawer and cleaner.
-Remove any text, characters, or sound effects in the center of this manga crop and seamlessly reconstruct the underlying black-and-white manga line art, screentones, or white bubble background. Keep the framing and outer edges identical. Output only the cleaned image with no text.`;
+    const prompt = maskedBytes
+      ? "Professional manga redrawer and cleaner. Edit image 0 by removing all text, Japanese characters, letters, speech bubbles or sound effects inside the magenta highlighted area shown in image 1. Seamlessly reconstruct the underlying black-and-white manga line art, screentones, halftones, hatching, shading, and background. Keep everything outside the highlighted area 100% identical in color, brightness, contrast, and alignment. Output only the clean manga artwork with no magenta highlight and no text."
+      : "Professional manga redrawer and cleaner. Edit image 0 by removing any text, letters, or sound effects in the center and seamlessly reconstructing the underlying black-and-white manga artwork, line art, screentones, and background. Keep the framing, brightness, and outer regions identical. Output only the clean manga artwork with no text.";
 
-    const parts: any[] = [
-      { text: instruction },
-      { inlineData: { mimeType, data: cropBase64 } },
-    ];
-    if (maskedBase64) {
-      parts.push({ inlineData: { mimeType: "image/png", data: maskedBase64 } });
-    }
+    let lastError = "Nessun modello Cloudflare FLUX.2 disponibile";
 
-    let lastError = "Nessun modello Gemini Image disponibile";
-
-    for (const model of modelsToTry) {
+    for (const model of CLOUDFLARE_FLUX_MODEL_CHAIN) {
       try {
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-          model
-        )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const form = new FormData();
+        form.append("prompt", prompt);
+        form.append("width", String(width));
+        form.append("height", String(height));
+        form.append("input_image_0", new Blob([cropBytes], { type: mimeType }), "crop.png");
+        if (maskedBytes) {
+          form.append("input_image_1", new Blob([maskedBytes], { type: "image/png" }), "masked.png");
+        }
+        if (model.endsWith("dev")) {
+          form.append("steps", "20");
+        }
+
+        const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(
+          cfAccountId
+        )}/ai/run/${model}`;
 
         const res = await fetch(endpoint, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ role: "user", parts }],
-            generationConfig: {
-              responseModalities: ["IMAGE", "TEXT"],
-              temperature: 0.25,
-            },
-            safetySettings: [
-              { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
-              { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
-              { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
-              { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
-            ],
-          }),
+          headers: {
+            Authorization: `Bearer ${cfToken}`,
+          },
+          body: form,
         });
 
         if (!res.ok) {
@@ -161,23 +185,34 @@ Remove any text, characters, or sound effects in the center of this manga crop a
           continue;
         }
 
-        const data = (await res.json()) as any;
-        const respParts = data?.candidates?.[0]?.content?.parts || [];
-        const imgPart = respParts.find((p: any) => p?.inlineData?.data);
+        const contentType = res.headers.get("content-type") || "";
+        let imageDataUrl = "";
 
-        if (!imgPart?.inlineData?.data) {
+        if (contentType.includes("application/json")) {
+          const data = (await res.json()) as any;
+          const imgB64 = data?.result?.image || data?.image;
+          if (typeof imgB64 === "string" && imgB64.length > 100) {
+            imageDataUrl = imgB64.startsWith("data:") ? imgB64 : `data:image/jpeg;base64,${imgB64}`;
+          }
+        } else {
+          const arrBuf = await res.arrayBuffer();
+          if (arrBuf.byteLength > 100) {
+            const outMime = contentType.split(";")[0] || "image/jpeg";
+            imageDataUrl = `data:${outMime};base64,${Buffer.from(arrBuf).toString("base64")}`;
+          }
+        }
+
+        if (!imageDataUrl) {
           lastError = `${model}: nessuna immagine generata nella risposta`;
           continue;
         }
 
         const newUsed = usedSoFar + 1;
-        const outMime = imgPart.inlineData.mimeType || "image/png";
-
         return Response.json(
           {
             success: true,
             model,
-            imageDataUrl: `data:${outMime};base64,${imgPart.inlineData.data}`,
+            imageDataUrl,
             quota: {
               weekKey,
               limit: MAX_WEEKLY_AI_CLEANS,
@@ -187,7 +222,7 @@ Remove any text, characters, or sound effects in the center of this manga crop a
           },
           {
             headers: {
-              "Set-Cookie": buildQuotaCookieHeader(weekKey, newUsed, apiKey),
+              "Set-Cookie": buildQuotaCookieHeader(weekKey, newUsed, secret),
             },
           }
         );
@@ -205,13 +240,13 @@ Remove any text, characters, or sound effects in the center of this manga crop a
           used: usedSoFar,
           remaining: Math.max(0, MAX_WEEKLY_AI_CLEANS - usedSoFar),
         },
-        error: `Redraw Gemini Image non riuscito (verifica che il progetto della chiave su Google AI Studio non sia in Free Tier con quota 0): ${lastError}`,
+        error: `Ricostruzione disegno non riuscita: ${lastError}`,
       },
       { status: 200 }
     );
   } catch (err: any) {
     return Response.json(
-      { success: false, error: err?.message || "Errore durante il redraw Gemini." },
+      { success: false, error: err?.message || "Errore durante la ricostruzione del disegno." },
       { status: 200 }
     );
   }
