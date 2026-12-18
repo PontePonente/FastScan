@@ -1831,9 +1831,9 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                               ? "bg-red-100 text-red-700 border-red-200"
                               : "bg-indigo-50 text-indigo-700 border-indigo-200"
                           }`}
-                          title="Limite massimo di 5 ricostruzioni IA a settimana (si azzera ogni lunedì)"
+                          title="Limite massimo di 5 ricostruzioni a settimana (si azzera ogni lunedì)"
                         >
-                          Clean IA: {Math.max(0, WEEKLY_AI_CLEAN_LIMIT - weeklyAiCleanUsed)}/{WEEKLY_AI_CLEAN_LIMIT} rimasti
+                          Clean: {Math.max(0, WEEKLY_AI_CLEAN_LIMIT - weeklyAiCleanUsed)}/{WEEKLY_AI_CLEAN_LIMIT} rimasti
                         </span>
                       )}
                     </div>
@@ -1913,9 +1913,9 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                             )}
                             {isCloudStandaloneMode()
                               ? weeklyAiCleanUsed >= WEEKLY_AI_CLEAN_LIMIT
-                                ? "Limite Clean IA raggiunto (0/5)"
-                                : `✨ Ricostruisci Disegno IA (${Math.max(0, WEEKLY_AI_CLEAN_LIMIT - weeklyAiCleanUsed)}/${WEEKLY_AI_CLEAN_LIMIT})`
-                              : "🎨 Ricostruisci Disegno (LaMa IA)"}
+                                ? "Limite raggiunto (0/5)"
+                                : `✨ Ricostruisci Disegno (${Math.max(0, WEEKLY_AI_CLEAN_LIMIT - weeklyAiCleanUsed)}/${WEEKLY_AI_CLEAN_LIMIT})`
+                              : "🎨 Ricostruisci Disegno"}
                           </button>
 
                           <button
@@ -1928,6 +1928,12 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                         </div>
                       )}
                     </div>
+
+                    {error && (
+                      <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-[11px] text-red-700 leading-snug break-words">
+                        <strong>Errore:</strong> {error}
+                      </div>
+                    )}
                   </div>
 
                   <div className="pt-2">
