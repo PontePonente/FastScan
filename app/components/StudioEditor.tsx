@@ -5,10 +5,11 @@ import { apiFetch, apiUrl, isCloudStandaloneMode, subscribeApiConfig } from "@/u
 import {
   applyWhitePolygonToImage,
   autoCleanWhiteBalloons,
+  compositeRedrawIntoClean,
   descrambleBlobIfNeeded,
   drawAnnotatedImage,
+  extractLassoCropForGemini,
   formatTextToOvalClient,
-  inpaintMangaAreaClient,
   loadImageElement,
   prepareImageForGeminiVision,
   renderBalloonsOnCleanCanvas,
@@ -24,6 +25,36 @@ import {
 // ─── Chiavi localStorage ───────────────────────────────────────────────────
 const LS_SESSION = "fastscanai_session_v2";
 const LS_CHAPTER = "fastscanai_chapter_v2";
+const LS_WEEKLY_AI_CLEAN = "ose_weekly_ai_clean_v1";
+const WEEKLY_AI_CLEAN_LIMIT = 5;
+
+function getClientIsoWeekKey(now = new Date()): string {
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, "0")}`;
+}
+
+function readLocalWeeklyAiCleans(): { weekKey: string; used: number } {
+  const currentWeek = getClientIsoWeekKey();
+  try {
+    const raw = localStorage.getItem(LS_WEEKLY_AI_CLEAN);
+    if (!raw) return { weekKey: currentWeek, used: 0 };
+    const parsed = JSON.parse(raw);
+    if (parsed?.weekKey === currentWeek && typeof parsed?.used === "number") {
+      return { weekKey: currentWeek, used: Math.max(0, parsed.used) };
+    }
+  } catch {}
+  return { weekKey: currentWeek, used: 0 };
+}
+
+function saveLocalWeeklyAiCleans(weekKey: string, used: number): void {
+  try {
+    localStorage.setItem(LS_WEEKLY_AI_CLEAN, JSON.stringify({ weekKey, used }));
+  } catch {}
+}
 
 // ─── Font Base (automatici per capitolo) & Font Extra ─────────────────────
 type BaseFontFamily = "anime-ace" | "cc-meanwhile";
@@ -143,6 +174,32 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
   const [annotatedImageUrl, setAnnotatedImageUrl] = useState<string | null>(null);
   const [cleanImageUrl, setCleanImageUrl] = useState<string | null>(null);
   const [cleanHistory, setCleanHistory] = useState<string[]>([]);
+  const [weeklyAiCleanUsed, setWeeklyAiCleanUsed] = useState<number>(() => {
+    if (typeof window === "undefined") return 0;
+    return readLocalWeeklyAiCleans().used;
+  });
+
+  useEffect(() => {
+    if (!isCloudStandaloneMode()) return;
+    let active = true;
+    (async () => {
+      try {
+        const res = await apiFetch("/api/redraw", { method: "GET" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!active || !data?.success) return;
+        const local = readLocalWeeklyAiCleans();
+        const serverUsed = typeof data.used === "number" ? data.used : 0;
+        const syncedUsed = Math.max(local.used, serverUsed);
+        const wk = data.weekKey || local.weekKey;
+        saveLocalWeeklyAiCleans(wk, syncedUsed);
+        setWeeklyAiCleanUsed(syncedUsed);
+      } catch {}
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
   const [finalImageUrl, setFinalImageUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [displayScale, setDisplayScale] = useState<number>(0.5);
@@ -668,16 +725,60 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
         if (!cleanImageUrl) {
           throw new Error("Immagine pulita non caricata in memoria.");
         }
-        // Salva snapshot precedente per permettere Annulla (Undo)
-        setCleanHistory((prev) => [...prev.slice(-9), cleanImageUrl]);
 
         if (mode === "white") {
+          setCleanHistory((prev) => [...prev.slice(-9), cleanImageUrl]);
           const updated = await applyWhitePolygonToImage(cleanImageUrl, lassoPoints);
           setCleanImageUrl(updated);
         } else {
-          // Ricostruzione 100% gratuita direttamente nel browser (Criminisi Exemplar-Based Inpainting)
-          const reconstructed = await inpaintMangaAreaClient(cleanImageUrl, lassoPoints);
-          setCleanImageUrl(reconstructed);
+          // Controllo limite settimanale (max 5 clean IA a settimana)
+          const localQuota = readLocalWeeklyAiCleans();
+          const currentUsed = Math.max(weeklyAiCleanUsed, localQuota.used);
+          if (currentUsed >= WEEKLY_AI_CLEAN_LIMIT) {
+            setWeeklyAiCleanUsed(currentUsed);
+            throw new Error(
+              `Hai raggiunto il limite di ${WEEKLY_AI_CLEAN_LIMIT} clean IA per questa settimana. Il contatore si azzera lunedì.`
+            );
+          }
+
+          const { cropBase64, maskedCropBase64, cropRect } = await extractLassoCropForGemini(
+            cleanImageUrl,
+            lassoPoints
+          );
+          const res = await apiFetch("/api/redraw", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              cropBase64,
+              maskedCropBase64,
+              mimeType: "image/png",
+            }),
+          });
+          const data = await parseJsonResponse(res, "Errore durante il Redraw Gemini AI");
+          if (data?.quota && typeof data.quota.used === "number") {
+            const nextUsed = Math.max(currentUsed, data.quota.used);
+            saveLocalWeeklyAiCleans(data.quota.weekKey || localQuota.weekKey, nextUsed);
+            setWeeklyAiCleanUsed(nextUsed);
+          }
+          if (!data.success || !data.imageDataUrl) {
+            throw new Error(data.error || "Gemini Image non ha restituito un'immagine ricostruita.");
+          }
+
+          // Salva snapshot precedente per Undo solo dopo successo
+          setCleanHistory((prev) => [...prev.slice(-9), cleanImageUrl]);
+          const composited = await compositeRedrawIntoClean(
+            cleanImageUrl,
+            lassoPoints,
+            data.imageDataUrl,
+            cropRect
+          );
+          setCleanImageUrl(composited);
+
+          if (!data?.quota) {
+            const nextUsed = currentUsed + 1;
+            saveLocalWeeklyAiCleans(localQuota.weekKey, nextUsed);
+            setWeeklyAiCleanUsed(nextUsed);
+          }
         }
         setCleanImageKey(Date.now());
         setLassoPoints([]);
@@ -1718,9 +1819,23 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
 
                   {/* ─── BOX STRUMENTO LAZO ─── */}
                   <div className="p-3.5 bg-amber-50/70 rounded-xl border border-amber-200 space-y-2">
-                    <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
-                      <Icon icon="carbon:lasso-polygon" className="w-4 h-4 text-amber-600" />
-                      <span>Strumento Lazo per Ritocchi Manuali</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
+                        <Icon icon="carbon:lasso-polygon" className="w-4 h-4 text-amber-600" />
+                        <span>Strumento Lazo per Ritocchi Manuali</span>
+                      </div>
+                      {isCloudStandaloneMode() && (
+                        <span
+                          className={`text-[11px] font-bold px-2 py-0.5 rounded-full border ${
+                            weeklyAiCleanUsed >= WEEKLY_AI_CLEAN_LIMIT
+                              ? "bg-red-100 text-red-700 border-red-200"
+                              : "bg-indigo-50 text-indigo-700 border-indigo-200"
+                          }`}
+                          title="Limite massimo di 5 ricostruzioni IA a settimana (si azzera ogni lunedì)"
+                        >
+                          Clean IA: {Math.max(0, WEEKLY_AI_CLEAN_LIMIT - weeklyAiCleanUsed)}/{WEEKLY_AI_CLEAN_LIMIT} rimasti
+                        </span>
+                      )}
                     </div>
                     <p className="text-[11px] text-gray-600 leading-snug">
                       Se è rimasto del testo sfuggito o una sbavatura nel disegno, attiva il lazo, traccia una sagoma col mouse attorno all'area e premi il tasto qui sotto per forzare la pulizia IA su quell'area:
@@ -1780,16 +1895,27 @@ export const StudioEditor: React.FC<StudioEditorProps> = ({ initialFile, onClose
                           <button
                             type="button"
                             onClick={() => handleExecuteLassoInpaint("inpaint")}
-                            disabled={isInpaintingArea}
+                            disabled={
+                              isInpaintingArea ||
+                              (isCloudStandaloneMode() && weeklyAiCleanUsed >= WEEKLY_AI_CLEAN_LIMIT)
+                            }
                             className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all"
-                            title="Ricostruisce disegni, retini e sfondi complessi gratuitamente"
+                            title={
+                              isCloudStandaloneMode() && weeklyAiCleanUsed >= WEEKLY_AI_CLEAN_LIMIT
+                                ? "Limite settimanale raggiunto (5/5): si azzera lunedì"
+                                : "Ricostruisce disegni, retini e sfondi complessi con Gemini Flash Image (max 5/settimana)"
+                            }
                           >
                             {isInpaintingArea ? (
                               <Icon icon="carbon:progress-bar-round" className="w-3.5 h-3.5 animate-spin" />
                             ) : (
                               <Icon icon="carbon:clean" className="w-3.5 h-3.5" />
                             )}
-                            {isCloudStandaloneMode() ? "🎨 Ricostruisci Disegno & Retini" : "🎨 Ricostruisci Disegno (LaMa IA)"}
+                            {isCloudStandaloneMode()
+                              ? weeklyAiCleanUsed >= WEEKLY_AI_CLEAN_LIMIT
+                                ? "Limite Clean IA raggiunto (0/5)"
+                                : `✨ Ricostruisci Disegno IA (${Math.max(0, WEEKLY_AI_CLEAN_LIMIT - weeklyAiCleanUsed)}/${WEEKLY_AI_CLEAN_LIMIT})`
+                              : "🎨 Ricostruisci Disegno (LaMa IA)"}
                           </button>
 
                           <button

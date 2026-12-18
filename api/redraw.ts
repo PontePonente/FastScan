@@ -1,10 +1,68 @@
+import crypto from "node:crypto";
+
 const IMAGE_EDIT_MODEL_CHAIN = [
-  "gemini-3.1-flash-image",
-  "gemini-3.1-flash-image-preview",
+  "gemini-3.1-flash-lite-image",
   "gemini-2.5-flash-image",
-  "gemini-3-pro-image",
+  "gemini-3.1-flash-image-preview",
+  "gemini-3.1-flash-image",
   "gemini-3-pro-image-preview",
 ];
+
+const MAX_WEEKLY_AI_CLEANS = 5;
+const QUOTA_COOKIE_NAME = "ose_ai_clean_quota";
+
+// Calcola la chiave settimana ISO (es. "2026-W51", si azzera ogni lunedì UTC)
+function getCurrentIsoWeekKey(now = new Date()): string {
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, "0")}`;
+}
+
+function signQuotaPayload(payload: string, secret: string): string {
+  return crypto.createHmac("sha256", secret).update(payload).digest("base64url").slice(0, 24);
+}
+
+function readQuotaFromCookie(request: Request, weekKey: string, secret: string): number {
+  const cookieHeader = request.headers.get("cookie") || "";
+  const match = cookieHeader
+    .split(";")
+    .map((c) => c.trim())
+    .find((c) => c.startsWith(`${QUOTA_COOKIE_NAME}=`));
+  if (!match) return 0;
+
+  const raw = decodeURIComponent(match.slice(QUOTA_COOKIE_NAME.length + 1));
+  const [wk, countStr, sig] = raw.split(".");
+  if (!wk || !countStr || !sig || wk !== weekKey) return 0;
+
+  const expected = signQuotaPayload(`${wk}.${countStr}`, secret);
+  if (sig !== expected) return 0;
+
+  const count = Number.parseInt(countStr, 10);
+  return Number.isFinite(count) && count >= 0 ? count : 0;
+}
+
+function buildQuotaCookieHeader(weekKey: string, used: number, secret: string): string {
+  const payload = `${weekKey}.${used}`;
+  const sig = signQuotaPayload(payload, secret);
+  const value = encodeURIComponent(`${payload}.${sig}`);
+  return `${QUOTA_COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=691200`;
+}
+
+export async function GET(request: Request) {
+  const apiKey = (process.env.GEMINI_API_KEY || "ose-quota-secret").trim();
+  const weekKey = getCurrentIsoWeekKey();
+  const used = readQuotaFromCookie(request, weekKey, apiKey);
+  return Response.json({
+    success: true,
+    weekKey,
+    limit: MAX_WEEKLY_AI_CLEANS,
+    used,
+    remaining: Math.max(0, MAX_WEEKLY_AI_CLEANS - used),
+  });
+}
 
 export async function POST(request: Request) {
   try {
@@ -13,6 +71,24 @@ export async function POST(request: Request) {
       return Response.json(
         { success: false, error: "GEMINI_API_KEY non configurata su Vercel." },
         { status: 500 }
+      );
+    }
+
+    const weekKey = getCurrentIsoWeekKey();
+    const usedSoFar = readQuotaFromCookie(request, weekKey, apiKey);
+
+    if (usedSoFar >= MAX_WEEKLY_AI_CLEANS) {
+      return Response.json(
+        {
+          success: false,
+          limitReached: true,
+          weekKey,
+          limit: MAX_WEEKLY_AI_CLEANS,
+          used: usedSoFar,
+          remaining: 0,
+          error: `Limite settimanale raggiunto (${usedSoFar}/${MAX_WEEKLY_AI_CLEANS} clean IA usati questa settimana). Il contatore si azzera lunedì.`,
+        },
+        { status: 200 }
       );
     }
 
@@ -94,12 +170,27 @@ Remove any text, characters, or sound effects in the center of this manga crop a
           continue;
         }
 
+        const newUsed = usedSoFar + 1;
         const outMime = imgPart.inlineData.mimeType || "image/png";
-        return Response.json({
-          success: true,
-          model,
-          imageDataUrl: `data:${outMime};base64,${imgPart.inlineData.data}`,
-        });
+
+        return Response.json(
+          {
+            success: true,
+            model,
+            imageDataUrl: `data:${outMime};base64,${imgPart.inlineData.data}`,
+            quota: {
+              weekKey,
+              limit: MAX_WEEKLY_AI_CLEANS,
+              used: newUsed,
+              remaining: Math.max(0, MAX_WEEKLY_AI_CLEANS - newUsed),
+            },
+          },
+          {
+            headers: {
+              "Set-Cookie": buildQuotaCookieHeader(weekKey, newUsed, apiKey),
+            },
+          }
+        );
       } catch (e: any) {
         lastError = `${model}: ${e?.message || "errore rete"}`;
       }
@@ -108,7 +199,13 @@ Remove any text, characters, or sound effects in the center of this manga crop a
     return Response.json(
       {
         success: false,
-        error: `Redraw Gemini Image non riuscito (verifica che i crediti/billing Google AI Pro siano attivi sulla chiave API): ${lastError}`,
+        quota: {
+          weekKey,
+          limit: MAX_WEEKLY_AI_CLEANS,
+          used: usedSoFar,
+          remaining: Math.max(0, MAX_WEEKLY_AI_CLEANS - usedSoFar),
+        },
+        error: `Redraw Gemini Image non riuscito (verifica che il progetto della chiave su Google AI Studio non sia in Free Tier con quota 0): ${lastError}`,
       },
       { status: 200 }
     );
